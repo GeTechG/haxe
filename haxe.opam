@@ -31,7 +31,8 @@ depends: [
   "pcre2"
   "conf-zlib"
   "conf-neko"
-  "luv" {>= "0.5.13"}
+  "luv" {= "0.5.14"} # The subprocess adapter uses Luv's internal bindings.
+  "ctypes"
   "ipaddr"
   "terminal_size"
   "domainslib" {>= "0.5.2"}

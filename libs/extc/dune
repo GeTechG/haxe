@@ -12,7 +12,7 @@
 
 (library
 	(name extproc)
-	(libraries unix luv)
-	(modules process)
+	(libraries unix luv ctypes)
+	(modules process process_spawn)
 	(wrapped false)
 )
