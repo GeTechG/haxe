@@ -236,10 +236,10 @@ let destruction (com : Common.context) scom ectx detail_times rename_locals_conf
 				| "no" -> DceNo
 				| _ -> failwith ("Unknown DCE mode " ^ dce_mode)
 			in
-			let std_paths = com.class_paths#get_std_paths in
+			let is_std_file file = SourceScope.matcher com.class_paths file SourceScope.Std in
 			let mscom = Option.map of_com (com.get_macros()) in
 			let main = com.main.main_expr in
-			let types = Dce.run pool scom mscom main dce_mode std_paths all_types in
+			let types = Dce.run pool scom mscom main dce_mode is_std_file all_types in
 			types
 		) in
 		let all_types_array = Array.of_list all_types in
@@ -349,13 +349,14 @@ let save_class_state compilation_step t =
 			Option.may save_vars f.cf_expr;
 			let mk_overload_restore f =
 				add_class_field_flag f CfPostProcessed;
-				f.cf_name,f.cf_kind,f.cf_expr,f.cf_type,f.cf_meta,f.cf_params
+				f.cf_name,f.cf_kind,f.cf_expr,f.cf_type,f.cf_meta,f.cf_params,has_class_field_flag f CfOverride
 			in
 			( f,mk_overload_restore f, List.map (fun f -> f,mk_overload_restore f) f.cf_overloads )
 		in
 		let restore_field (f,res,overloads) =
-			let restore_field (f,(name,kind,expr,t,meta,params)) =
+			let restore_field (f,(name,kind,expr,t,meta,params,override)) =
 				f.cf_name <- name; f.cf_kind <- kind; f.cf_expr <- expr; f.cf_type <- t; f.cf_meta <- meta; f.cf_params <- params;
+				if override then add_class_field_flag f CfOverride else remove_class_field_flag f CfOverride;
 				f
 			in
 			let f = restore_field (f,res) in
@@ -538,4 +539,6 @@ let run com ectx before_destruction =
 		com.callbacks#run com.error_ext com.callbacks#get_after_save;
 	);
 	before_destruction();
-	destruction com scom ectx detail_times rename_locals_config com.types all_types_array
+	(* Sort again: cached types hold the expressions saved above, new types held unfiltered ones during the first sort. *)
+	com.types <- fst (Finalization.sort_types ~warn:false com com.module_lut);
+	destruction com scom ectx detail_times rename_locals_config com.types (Array.of_list com.types)

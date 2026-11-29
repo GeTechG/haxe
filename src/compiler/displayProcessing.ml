@@ -24,7 +24,11 @@ let process_display_configuration com =
 			add_diagnostics_message ~depth com s p MKInfo
 		);
 		com.warning <- (fun ?(depth = 0) w options s p ->
-			match Warning.get_mode w (options @ com.warning_options) with
+			let mode = match Common.scoped_warning_mode com w p with
+				| Some mode -> mode
+				| None -> Warning.get_mode w (options @ com.warning_options)
+			in
+			match mode with
 			| WMEnable ->
 				add_diagnostics_message ~depth com s p (MKWarning(w,options))
 			| WMDisable ->
@@ -145,7 +149,7 @@ let load_display_module_in_macro tctx display_file_dot_path clear = match displa
 
 let load_display_file_standalone (ctx : Typecore.typer) file =
 	let com = ctx.com in
-	let (pack,decls),_ = TypeloadParse.parse_module_file com (ClassPaths.create_resolved_file file ctx.com.empty_class_path) null_pos in
+	let (pack,decls),_,_ = TypeloadParse.parse_module_file com (ClassPaths.create_resolved_file file ctx.com.empty_class_path) null_pos in
 	let path = Path.FilePath.parse file in
 	let name = match path.file_name with
 		| None -> "?DISPLAY"
@@ -167,7 +171,7 @@ let load_display_content_standalone (ctx : Typecore.typer) input =
 	let file = file_input_marker in
 	let p = file_pos file in
 	let parsed = TypeloadParse.parse_file_from_string com file p input in
-	let (pack,decls),_ = TypeloadParse.handle_parser_result com p parsed in
+	let (pack,decls),_,_ = TypeloadParse.handle_parser_result com p parsed in
 	ignore(TypeloadModule.type_module ctx.com ctx.g (pack,"?DISPLAY") file ~dont_check_path:true decls p)
 
 (* 4. Display processing before typing *)

@@ -116,12 +116,9 @@ class file_keys = object(self)
 			Hashtbl.add cache file key;
 			key
 
-	val virtual_counter = ref 0
-
 	method generate_virtual mpath step =
-		incr virtual_counter;
 		let base = match fst mpath with | [] -> "." | pack -> ExtLib.String.join "/" pack in
-		Printf.sprintf "%s/%s_%i_%i" base (snd mpath) step !virtual_counter
+		Printf.sprintf "%s/%s_%i" base (snd mpath) step
 
 end
 
@@ -319,9 +316,11 @@ and context = {
 	mutable info : ?depth:int -> string -> pos -> unit;
 	mutable warning : Gctx.warning_function;
 	mutable warning_options : warning_option list list;
+	mutable scoped_warning_options : (warning_option * SourceScope.t) list;
 	mutable get_messages : unit -> Message.t list;
 	mutable filter_messages : (Message.t -> bool) -> unit;
-	mutable run_command : string -> int;
+	(* [cwd]: the directory to run the command in, if not the current one *)
+	mutable run_command : ?cwd:string -> string -> int;
 	mutable run_command_args : string -> string list -> int;
 	(* typing setup *)
 	mutable load_extern_type : (string * (path -> pos -> Ast.package option)) list; (* allow finding types which are not in sources *)
@@ -366,7 +365,7 @@ let to_gctx com = {
 	defines = com.defines;
 	basic = com.basic;
 	class_paths = com.class_paths;
-	run_command = com.run_command;
+	run_command = (fun cmd -> com.run_command cmd);
 	run_command_args = com.run_command_args;
 	warning = com.warning;
 	error = com.error;
@@ -378,7 +377,12 @@ let to_gctx com = {
 	modules = com.modules;
 	main = com.main;
 	types = com.types;
-	resources = com.resources;
+	resources = (
+		let l = List.sort compare (Hashtbl.fold (fun k v acc -> (k,v) :: acc) com.resources []) in
+		let h = Hashtbl.create (List.length l) in
+		List.iter (fun (k,v) -> Hashtbl.add h k v) l;
+		h
+	);
 	native_libs = (match com.platform with
 		| Jvm -> (com.native_libs.java_libs :> NativeLibraries.native_library_base list)
 		| Flash -> (com.native_libs.swf_libs  :> NativeLibraries.native_library_base list)
@@ -403,6 +407,14 @@ let module_warning com m w options msg p =
 		DynArray.add m.m_extra.m_cache_bound_objects (Message cm)
 	end;
 	com.warning w options msg p
+
+let scoped_warning_mode com w p =
+	match com.scoped_warning_options with
+	| [] ->
+		None
+	| scoped ->
+		let in_scope = if p.pfile = "?" then (fun _ -> false) else SourceScope.matcher com.class_paths p.pfile in
+		Warning.matches_scoped w scoped in_scope
 
 (* Defines *)
 
@@ -746,7 +758,7 @@ let create sctx request_scope part_scope display_mode =
 		platform = Cross;
 		config = default_config;
 		custom_ext = None;
-		run_command = Sys.command;
+		run_command = (fun ?cwd cmd -> Process.command ?cwd cmd);
 		run_command_args = (fun s args -> com.run_command (Printf.sprintf "%s %s" s (String.concat " " args)));
 		empty_class_path = new ClassPath.directory_class_path "" User;
 		class_paths = new ClassPaths.class_paths;
@@ -779,6 +791,10 @@ let create sctx request_scope part_scope display_mode =
 		info = (fun ?depth _ _ -> die "" __LOC__);
 		warning = (fun ?depth _ _ _ -> die "" __LOC__);
 		warning_options = [List.map (fun w -> {wo_warning = w;wo_mode = WMDisable}) WarningList.disabled_warnings];
+		scoped_warning_options = [
+			{wo_warning = WDeprecated; wo_mode = WMDisable},SourceScope.Lib None;
+			{wo_warning = WDeprecated; wo_mode = WMDisable},SourceScope.Std;
+		];
 		error = (fun _ _ -> die "" __LOC__);
 		error_ext = (fun _ -> die "" __LOC__);
 		get_messages = (fun() -> []);
@@ -904,6 +920,7 @@ let clone com is_macro_context =
 		info = com.info;
 		warning = com.warning;
 		warning_options = com.warning_options;
+		scoped_warning_options = com.scoped_warning_options;
 		error = com.error;
 		error_ext = com.error_ext;
 		get_messages = com.get_messages;
@@ -957,7 +974,23 @@ let clone com is_macro_context =
 		hxb_reader_stats = HxbReader.create_hxb_reader_stats ();
 	}
 
-let file_time file = Extc.filetime file
+let file_time file = Vfs.mtime file
+
+(* Writes [content] to [file] unless the file already has exactly this content. *)
+let write_file_if_changed file content =
+	let same =
+		try
+			let ch = open_in_bin file in
+			Std.finally (fun () -> close_in ch) (fun () ->
+				in_channel_length ch = String.length content && really_input_string ch (String.length content) = content
+			) ()
+		with Sys_error _ | End_of_file -> false
+	in
+	if not same then begin
+		let ch = open_out_bin file in
+		Std.finally (fun () -> close_out ch) (fun () -> output_string ch content) ();
+		Vfs.invalidate file
+	end
 
 let flash_versions = List.map (fun v ->
 	let maj = int_of_float v in
@@ -1067,6 +1100,8 @@ let rec has_feature com f =
 							has_class_flag c CUsed;
 						| TAbstractDecl a ->
 							Meta.has Meta.ValueUsed a.a_meta
+						| TEnumDecl e ->
+							has_enum_flag e EnUsed
 						| _ -> Meta.has Meta.Used (t_infos t).mt_meta
 					end;
 				| TClassDecl c when (has_class_flag c CExtern) && (com.platform <> Js || cl <> "Array" && cl <> "Math") ->

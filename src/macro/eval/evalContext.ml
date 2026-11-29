@@ -452,11 +452,7 @@ let push_environment ctx info =
 	else
 		no_debug
 	in
-	let locals = if info.num_locals = 0 then
-		empty_array
-	else
-		Array.make info.num_locals vnull
-	in
+	let locals = make_null_array info.num_locals in
 	let captures = if info.num_captures = 0 then
 		empty_array
 	else
@@ -547,7 +543,7 @@ let is v path =
 	if path = key_Dynamic then
 		v <> vnull
 	else match v with
-	| VInt32 _ -> path = key_Int || path = key_Float
+	| VInt _ -> path = key_Int || path = key_Float
 	| VInt64 _ -> path = key_eval_integers_Int64
 	| VFloat f -> path = key_Float || (path = key_Int && f = (float_of_int (int_of_float f)) && f <= 2147483647. && f >= -2147483648.)
 	| VTrue | VFalse -> path = key_Bool

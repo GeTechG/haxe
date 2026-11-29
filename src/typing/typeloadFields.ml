@@ -425,16 +425,6 @@ let build_module_def ctx mt meta fvars fbuild =
 				let e = build_enum_abstract ctx c a (fvars()) a.a_name_pos in
 				fbuild e;
 			)
-		| TClassDecl { cl_super = csup; cl_implements = interfaces; cl_kind = kind } ->
-			(* Go for @:using in parents and interfaces *)
-			let inherit_using (c,_) =
-				ti.mt_using <- ti.mt_using @ (t_infos (TClassDecl c)).mt_using
-			in
-			delay_late ctx.g PConnectField (fun () ->
-				Option.may inherit_using csup;
-				List.iter inherit_using interfaces;
-			);
-			None
 		| _ ->
 			None
 	in
@@ -737,7 +727,40 @@ module TypeBinding = struct
 		if not fctx.is_static && not cctx.is_lib then begin match get_declared cf.cf_name c.cl_super with
 				| None -> ()
 				| Some (csup,_) ->
-					display_error ctx.com ("Redefinition of variable " ^ cf.cf_name ^ " in subclass is not allowed. Previously declared at " ^ (s_type_path csup.cl_path) ) cf.cf_name_pos
+					let error_redefinition () =
+						display_error ctx.com ("Redefinition of variable " ^ cf.cf_name ^ " in subclass is not allowed. Previously declared at " ^ (s_type_path csup.cl_path)) cf.cf_name_pos
+					in
+					(try
+						let cf_parent = PMap.find cf.cf_name csup.cl_fields in
+						if (
+							has_class_field_flag cf_parent CfPublic
+							&& not (has_class_field_flag cf CfPublic)
+						) then
+							display_error ctx.com ("Variable " ^ cf.cf_name ^ " has less visibility (public/private) than superclass one") cf.cf_name_pos
+						else if is_physical_var_field cf_parent then
+							error_redefinition ()
+						else begin
+							(* Same rule as for structural unification: where the parent goes through an accessor, the
+							   child has to as well, or access through the two types would end up in different places. *)
+							let uctx = default_unification_context () in
+							let check is_read parent_acc child_acc =
+								if unify_var_access uctx child_acc parent_acc then
+									true
+								else begin
+									display_error ctx.com (Printf.sprintf "Cannot redefine %s access of %s as %s in subclass, superclass uses %s"
+										(if is_read then "read" else "write") cf.cf_name
+										(TPrinting.s_access is_read child_acc) (TPrinting.s_access is_read parent_acc)) cf.cf_name_pos;
+									false
+								end
+							in
+							match cf.cf_kind, cf_parent.cf_kind with
+							| Var child_v, Var parent_v ->
+								ignore (check true parent_v.v_read child_v.v_read && check false parent_v.v_write child_v.v_write)
+							| _ ->
+								error_redefinition ()
+						end
+					with Not_found ->
+						error_redefinition ())
 		end
 
 	let bind_var_expression ctx_f cctx fctx cf e =
@@ -1454,9 +1477,20 @@ let create_property (ctx,cctx,fctx) c f cf (get,set,t,eo) p =
 					cf
 				in
 				if (has_class_flag c CInterface) then begin
-					let cf = generate_field () in
-					c.cl_fields <- PMap.add cf.cf_name cf c.cl_fields;
-					c.cl_ordered_fields <- cf :: c.cl_ordered_fields;
+					let cf_accessor = generate_field () in
+					c.cl_fields <- PMap.add cf_accessor.cf_name cf_accessor c.cl_fields;
+					(* right after the property, the getter before the setter *)
+					let rec insert = function
+						| f1 :: f2 :: l when f1 == cf && not is_getter && f2.cf_name = "get_" ^ cf.cf_name ->
+							f1 :: f2 :: cf_accessor :: l
+						| f1 :: l when f1 == cf ->
+							f1 :: cf_accessor :: l
+						| f1 :: l ->
+							f1 :: insert l
+						| [] ->
+							[cf_accessor]
+					in
+					c.cl_ordered_fields <- insert c.cl_ordered_fields;
 				end else if Diagnostics.error_in_diagnostics_run ctx.com f.cff_pos then begin
 					let cf_accessor = generate_field() in
 					remove_class_field_flag cf_accessor CfPublic;

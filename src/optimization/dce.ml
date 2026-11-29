@@ -27,11 +27,17 @@ type dce_mode =
 	| DceStd
 	| DceFull
 
+module TypeParameterTbl = Hashtbl.Make(struct
+	type t = tclass
+	let equal = (==)
+	let hash c = Hashtbl.hash (c.cl_path,c.cl_pos)
+end)
+
 type dce = {
 	scom : SafeCom.t;
 	mscom : SafeCom.t option;
 	full : bool;
-	std_dirs : string list;
+	is_std_file : string -> bool;
 	debug : bool;
 	follow_expr : dce -> texpr -> unit;
 	curclass : tclass;
@@ -42,6 +48,7 @@ type dce = {
 	merge_mutex : Mutex.t;
 	field_marker_mutex : Mutex.t;
 	used_mutex : Mutex.t;
+	marked_type_params : unit TypeParameterTbl.t;
 	feature_mutex : Mutex.t;
 	add_feature_manager : NowOrLater.t;
 }
@@ -85,15 +92,12 @@ let overrides_extern_field cf c =
 	in
 	loop c cf
 
-let is_std_file dce file =
-	List.exists (fun dir -> ExtString.String.starts_with file dir) dce.std_dirs
-
 let keep_metas = [Meta.Keep;Meta.Expose]
 
 (* check if a class is kept entirely *)
 let keep_whole_class dce c =
 	Meta.has_one_of keep_metas c.cl_meta
-	|| not (dce.full || is_std_file dce (Path.UniqueKey.lazy_path c.cl_module.m_extra.m_file) || has_meta Meta.Dce c.cl_meta)
+	|| not (dce.full || dce.is_std_file (Path.UniqueKey.lazy_path c.cl_module.m_extra.m_file) || has_meta Meta.Dce c.cl_meta)
 	|| super_forces_keep c
 	|| (match c with
 		| { cl_path = ([],("Math"|"Array"))} when dce.scom.platform = Js -> false
@@ -105,7 +109,7 @@ let keep_whole_class dce c =
 
 let keep_whole_enum dce en =
 	Meta.has_one_of keep_metas en.e_meta
-	|| not (dce.full || is_std_file dce (Path.UniqueKey.lazy_path en.e_module.m_extra.m_file) || has_meta Meta.Dce en.e_meta)
+	|| not (dce.full || dce.is_std_file (Path.UniqueKey.lazy_path en.e_module.m_extra.m_file) || has_meta Meta.Dce en.e_meta)
 
 (* check if a field carries @:dce, forcing it to be DCE-eligible even if its class is kept *)
 let field_forces_dce cf = has_meta Meta.Dce cf.cf_meta
@@ -225,14 +229,17 @@ and mark_field dce c cf kind =
 				| None -> ()
 				| Some ctor -> mark_field dce c ctor CfrConstructor
 
-let rec update_marked_class_fields dce c =
+and is_maybe_used cf =
+	has_class_field_flag cf CfMaybeUsed || has_class_field_flag cf CfStructurallyUsed
+
+and update_marked_class_fields dce c =
 	let dce = push_class dce c in
 	(* mark all :?used fields as surely :used now *)
 	List.iter (fun cf ->
-		if has_class_field_flag cf CfMaybeUsed then mark_field dce c cf CfrStatic
+		if is_maybe_used cf then mark_field dce c cf CfrStatic
 	) c.cl_ordered_statics;
 	List.iter (fun cf ->
-		if has_class_field_flag cf CfMaybeUsed then mark_field dce c cf CfrMember
+		if is_maybe_used cf then mark_field dce c cf CfrMember
 	) c.cl_ordered_fields;
 	(* we always have to keep super classes and implemented interfaces *)
 	(match TClass.get_cl_init c with None -> () | Some init -> dce.follow_expr dce init);
@@ -251,10 +258,10 @@ and mark_class dce c = if not (has_class_flag c CUsed) then begin
 		Mutex.unlock dce.used_mutex;
 end
 
-let rec mark_enum dce e = if not (Meta.has Meta.Used e.e_meta) then begin
+let rec mark_enum dce e = if not (has_enum_flag e EnUsed) then begin
 	Mutex.lock dce.used_mutex;
-	if not (Meta.has Meta.Used e.e_meta) then begin
-		e.e_meta <- (mk_used_meta e.e_pos) :: e.e_meta;
+	if not (has_enum_flag e EnUsed) then begin
+		add_enum_flag e EnUsed;
 		Mutex.unlock dce.used_mutex;
 		check_and_add_feature dce "has_enum";
 		check_feature dce (Printf.sprintf "%s.*" (s_type_path e.e_path));
@@ -280,10 +287,11 @@ and mark_t dce p t =
 			let stack = t :: stack in
 			match follow t with
 			| TInst({cl_kind = KTypeParameter ttp} as c,pl) ->
-				if not (has_class_flag c CUsed) then begin
-					add_class_flag c CUsed;
-					List.iter (loop stack) (get_constraints ttp);
-				end;
+				Mutex.lock dce.used_mutex;
+				let first = not (TypeParameterTbl.mem dce.marked_type_params c) in
+				if first then TypeParameterTbl.add dce.marked_type_params c ();
+				Mutex.unlock dce.used_mutex;
+				if first then List.iter (loop stack) (get_constraints ttp);
 				List.iter (loop stack) pl
 			| TInst(c,pl) ->
 				mark_class dce c;
@@ -815,6 +823,9 @@ let extract_if_feature meta =
 	in
 	loop meta
 
+let remove_usage_meta meta =
+	List.filter (fun (m,_,_) -> m <> Meta.Used && m <> Meta.DirectlyUsed) meta
+
 let collect_entry_points dce types =
 	let delayed = ref [] in
 	let check_feature cf_ref meta =
@@ -826,6 +837,7 @@ let collect_entry_points dce types =
 				Hashtbl.add dce.features s (ref [cf_ref])
 		) meta;
 	in
+	List.iter (fun t -> Hashtbl.reset (t_infos t).mt_module.m_extra.m_features) types;
 	List.iter (fun t ->
 		match t with
 		| TClassDecl c ->
@@ -834,6 +846,7 @@ let collect_entry_points dce types =
 			let keep_class = keep_whole_class dce c && (not (has_class_flag c CExtern) || (has_class_flag c CInterface)) in
 			let is_struct = dce.scom.platform = Hl && Meta.has Meta.Struct c.cl_meta in
 			let loop kind cf =
+				remove_class_field_flag cf CfMaybeUsed;
 				let cf_ref = mk_class_field_ref c cf kind dce.scom.is_macro_context in
 				let cf_if_feature = extract_if_feature cf.cf_meta in
 				check_feature cf_ref (cl_if_feature @ cf_if_feature);
@@ -854,11 +867,17 @@ let collect_entry_points dce types =
 					()
 			end;
 		| TEnumDecl en when keep_whole_enum dce en ->
-			en.e_meta <- Meta.remove Meta.Used en.e_meta;
+			remove_enum_flag en EnUsed;
+			en.e_meta <- remove_usage_meta en.e_meta;
 			delayed := (fun () ->
 				let dce = push_class dce {null_class with cl_module = en.e_module} in
 				mark_enum dce en;
 			) :: !delayed;
+		| TEnumDecl en ->
+			remove_enum_flag en EnUsed;
+			en.e_meta <- remove_usage_meta en.e_meta
+		| TAbstractDecl a ->
+			a.a_meta <- List.filter (fun (m,_,_) -> m <> Meta.ValueUsed) (remove_usage_meta a.a_meta)
 		| _ ->
 			()
 	) types;
@@ -873,7 +892,7 @@ let collect_entry_points dce types =
 let mark pool dce =
 	let rec loop () =
 		if DynArray.length dce.added_fields > 0 then begin
-			let cfl = DynArray.to_array dce.added_fields in
+			let cfl = LargeArray.of_dynarray dce.added_fields in
 			DynArray.clear dce.added_fields;
 			Hashtbl.iter (fun k _ -> Hashtbl.remove dce.features k) dce.checked_features;
 			Hashtbl.clear dce.checked_features;
@@ -964,7 +983,7 @@ let sweep dce types =
 					if dce.debug then print_endline ("[DCE] Removed class " ^ (s_type_path c.cl_path));
 					loop acc l)
 			end
- 		| (TEnumDecl en) as mt :: l when Meta.has Meta.Used en.e_meta || (has_enum_flag en EnExtern) || keep_whole_enum dce en ->
+ 		| (TEnumDecl en) as mt :: l when has_enum_flag en EnUsed || (has_enum_flag en EnExtern) || keep_whole_enum dce en ->
 			loop (mt :: acc) l
 		| TEnumDecl e :: l ->
 			if dce.debug then print_endline ("[DCE] Removed enum " ^ (s_type_path e.e_path));
@@ -976,13 +995,13 @@ let sweep dce types =
 	in
 	loop [] (List.rev types)
 
-let run pool scom mscom main mode std_paths types =
+let run pool scom mscom main mode is_std_file types =
 	let full = mode = DceFull in
 	let dce = {
 		scom = scom;
 		mscom = mscom;
 		full = full;
-		std_dirs = if full then [] else List.map (fun path -> Path.get_full_path path#path) std_paths;
+		is_std_file = is_std_file;
 		debug = Define.defined scom.defines Define.DceDebug;
 		added_fields = DynArray.create ();
 		follow_expr = expr;
@@ -993,6 +1012,7 @@ let run pool scom mscom main mode std_paths types =
 		merge_mutex = Mutex.create();
 		field_marker_mutex = Mutex.create();
 		used_mutex = Mutex.create();
+		marked_type_params = TypeParameterTbl.create 0;
 		feature_mutex = Mutex.create();
 		add_feature_manager = NowOrLater.create();
 	} in

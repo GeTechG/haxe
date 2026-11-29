@@ -169,9 +169,9 @@ abstract Int32(Int) from Int to Int {
 
 	@:op(A >= B) private static function floatGte(a:Float, b:Int32):Bool;
 
-	#if (lua || python || php)
+	#if (python || php)
 	@:op(~A) private static inline function complement(a:Int32):Int32
-		#if lua return lua.Boot.clampInt32(~a); #else return clamp(~a); #end
+		return clamp(~a);
 	#else
 	@:op(~A) private function complement():Int32;
 	#end
@@ -180,11 +180,11 @@ abstract Int32(Int) from Int to Int {
 
 	@:op(A & B) @:commutative private static function andInt(a:Int32, b:Int):Int32;
 
-	#if (lua || python || php)
-	@:op(A | B) private static #if (python || php) inline #end function or(a:Int32, b:Int32):Int32
+	#if (python || php)
+	@:op(A | B) private static inline function or(a:Int32, b:Int32):Int32
 		return clamp((a : Int) | (b : Int));
 
-	@:op(A | B) @:commutative private #if (python || php) inline #end static function orInt(a:Int32, b:Int):Int32
+	@:op(A | B) @:commutative private inline static function orInt(a:Int32, b:Int):Int32
 		return clamp((a : Int) | b);
 	#else
 	@:op(A | B) private static function or(a:Int32, b:Int32):Int32;
@@ -192,11 +192,11 @@ abstract Int32(Int) from Int to Int {
 	@:op(A | B) @:commutative private static function orInt(a:Int32, b:Int):Int32;
 	#end
 
-	#if (lua || python || php)
-	@:op(A ^ B) private static #if (python || php) inline #end function xor(a:Int32, b:Int32):Int32
+	#if (python || php)
+	@:op(A ^ B) private static inline function xor(a:Int32, b:Int32):Int32
 		return clamp((a : Int) ^ (b : Int));
 
-	@:op(A ^ B) @:commutative private static #if (python || php) inline #end function xorInt(a:Int32, b:Int):Int32
+	@:op(A ^ B) @:commutative private static inline function xorInt(a:Int32, b:Int):Int32
 		return clamp((a : Int) ^ b);
 	#else
 	@:op(A ^ B) private static function xor(a:Int32, b:Int32):Int32;
@@ -204,14 +204,14 @@ abstract Int32(Int) from Int to Int {
 	@:op(A ^ B) @:commutative private static function xorInt(a:Int32, b:Int):Int32;
 	#end
 
-	#if (lua || python || php)
-	@:op(A >> B) private static #if (python || php) inline #end function shr(a:Int32, b:Int32):Int32
+	#if (python || php)
+	@:op(A >> B) private static inline function shr(a:Int32, b:Int32):Int32
 		return clamp((a : Int) >> (b : Int));
 
-	@:op(A >> B) private static #if (python || php) inline #end function shrInt(a:Int32, b:Int):Int32
+	@:op(A >> B) private static inline function shrInt(a:Int32, b:Int):Int32
 		return clamp((a : Int) >> b);
 
-	@:op(A >> B) private static #if (python || php) inline #end function intShr(a:Int, b:Int32):Int32
+	@:op(A >> B) private static inline function intShr(a:Int, b:Int32):Int32
 		return clamp(a >> (b : Int));
 	#else
 	@:op(A >> B) private static function shr(a:Int32, b:Int32):Int32;
@@ -221,13 +221,24 @@ abstract Int32(Int) from Int to Int {
 	@:op(A >> B) private static function intShr(a:Int, b:Int32):Int32;
 	#end
 
+	#if (js || python || (lua && !lua_jit))
+	@:op(A >>> B) private static inline function ushr(a:Int32, b:Int32):Int32
+		return clamp((a : Int) >>> (b : Int));
+
+	@:op(A >>> B) private static inline function ushrInt(a:Int32, b:Int):Int32
+		return clamp((a : Int) >>> (b : Int));
+
+	@:op(A >>> B) private static inline function intUshr(a:Int, b:Int32):Int32
+		return clamp((a : Int) >>> (b : Int));
+	#else
 	@:op(A >>> B) private static function ushr(a:Int32, b:Int32):Int32;
 
 	@:op(A >>> B) private static function ushrInt(a:Int32, b:Int):Int32;
 
 	@:op(A >>> B) private static function intUshr(a:Int, b:Int32):Int32;
+	#end
 
-	#if (php || python || lua)
+	#if (python || php)
 	// PHP may be 64-bit, so shifts must be clamped
 	@:op(A << B) private static inline function shl(a:Int32, b:Int32):Int32
 		return clamp((a : Int) << (b : Int));
@@ -261,10 +272,7 @@ abstract Int32(Int) from Int to Int {
 	static var extraBits:Int = php.Const.PHP_INT_SIZE * 8 - 32;
 	#end
 
-	#if !lua
-	inline
-	#end
-	static function clamp(x:Int):Int {
+	inline static function clamp(x:Int):Int {
 		// force to-int conversion on platforms that require it
 		#if js
 		return x | 0;

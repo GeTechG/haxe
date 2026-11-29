@@ -8,6 +8,11 @@ open TypeloadCacheHook
 exception Dirty of module_skip_reason
 exception ServerError of string
 
+let parse_string com file p s =
+	match TypeloadParse.parse_file_from_string com file p s with
+	| ParseSuccess(data,pdi) -> Parser.ParseSuccess(data,{pdi with pd_digest = Some (Digest.string s)})
+	| result -> result
+
 let parse_file sctx com (rfile : ClassPaths.resolved_file) p =
 	let cc = CommonCache.get_cache com in
 	let file = rfile.file in
@@ -16,7 +21,7 @@ let parse_file sctx com (rfile : ClassPaths.resolved_file) p =
 	let is_display_file = DisplayPosition.display_position#is_in_file (com.part_scope.file_keys#get ffile) in
 	match is_display_file, sctx.ServerCompilationContext.current_stdin with
 	| true, Some stdin when (com.file_contents <> [] || Common.defined com Define.DisplayStdin) ->
-		TypeloadParse.parse_file_from_string com file p stdin
+		parse_string com file p stdin
 	| _ ->
 		let ftime = file_time ffile in
 		let data = Std.finally (Timer.start_timer com.timer_ctx ["server";"parser cache"]) (fun () ->
@@ -25,7 +30,7 @@ let parse_file sctx com (rfile : ClassPaths.resolved_file) p =
 				if cfile.c_time <> ftime then raise Not_found;
 				Parser.ParseSuccess((cfile.c_package,cfile.c_decls),cfile.c_pdi)
 			with Not_found ->
-				let parse_result = TypeloadParse.parse_file com rfile p in
+				let parse_result = parse_string com file p (TypeloadParse.read_file com rfile p) in
 				let info,is_unusual = match parse_result with
 					| ParseError(_,_,_) -> "not cached, has parse error",true
 					| ParseSuccess(data,pdi) ->
@@ -58,6 +63,14 @@ open ServerCompilationContext
 let stat dir =
 	(Unix.stat (Path.remove_trailing_slash dir)).Unix.st_mtime
 
+let absolute_class_paths (com : Common.context) =
+	List.map (fun cp -> cp#absolute_path) com.class_paths#as_list
+
+(* The empty class path is the working directory, which usually holds much more
+   than modules: its directories are watched by package, see [package_directory_changed]. *)
+let watched_class_paths (com : Common.context) =
+	List.filter_map (fun cp -> if cp#path = "" then None else Some cp#absolute_path) com.class_paths#as_list
+
 (* Gets a list of changed directories for the current compilation. *)
 let get_changed_directories sctx com =
 	let cs = sctx.cs in
@@ -69,19 +82,27 @@ let get_changed_directories sctx com =
 		let dirs = try
 			(* Next, get all directories from the cache and filter the ones that haven't changed. *)
 			let all_dirs = cs#find_directories sign in
+			let sub_dirs dir =
+				List.map Path.add_trailing_slash (Path.find_directories (platform_name com.platform) false [dir.c_path])
+			in
+			let rec add_new acc dir =
+				if not (cs#has_directory sign dir) then begin try
+					let time = stat dir in
+					ServerMessage.added_directory com "" dir;
+					let cdir = CompilationCache.create_directory dir time in
+					cs#add_directory sign cdir;
+					List.fold_left add_new (cdir :: acc) (sub_dirs cdir)
+				with Unix.Unix_error _ ->
+					acc
+				end else
+					acc
+			in
 			let dirs = List.fold_left (fun acc dir ->
 				try
 					let time' = stat dir.c_path in
 					if dir.c_mtime < time' then begin
 						dir.c_mtime <- time';
-						let sub_dirs = Path.find_directories (platform_name com.platform) false [dir.c_path] in
-						List.iter (fun dir ->
-							if not (cs#has_directory sign dir) then begin
-								let time = stat dir in
-								ServerMessage.added_directory com "" dir;
-								cs#add_directory sign (CompilationCache.create_directory dir time)
-							end;
-						) sub_dirs;
+						let acc = List.fold_left add_new acc (sub_dirs dir) in
 						(CompilationCache.create_directory dir.c_path time') :: acc
 					end else
 						acc
@@ -90,6 +111,8 @@ let get_changed_directories sctx com =
 					ServerMessage.removed_directory com "" dir.c_path;
 					acc
 			) [] all_dirs in
+			(* A class path directory created since is added like a new subdirectory. *)
+			let dirs = List.fold_left add_new dirs (watched_class_paths com) in
 			ServerMessage.changed_directories com "" dirs;
 			dirs
 		with Not_found ->
@@ -106,9 +129,9 @@ let get_changed_directories sctx com =
 					with Unix.Unix_error _ ->
 						()
 				in
-				let class_path_strings = com.class_paths#as_string_list in
+				let class_path_strings = watched_class_paths com in
 				List.iter add_dir class_path_strings;
-				List.iter add_dir (Path.find_directories (platform_name com.platform) true class_path_strings);
+				List.iter add_dir (List.map Path.add_trailing_slash (Path.find_directories (platform_name com.platform) true class_path_strings));
 				ServerMessage.found_directories com "" !dirs;
 				cs#add_directories sign !dirs
 			) :: sctx.delays;
@@ -123,6 +146,31 @@ let get_changed_directories sctx com =
 
 let get_changed_directories sctx com =
 	Timer.time com.Common.timer_ctx ["server";"module cache";"changed dirs"] (get_changed_directories sctx) com
+
+(* A directory of the working directory is watched from the first time a module
+   of its package is checked, and counts as changed then. *)
+let package_directory_changed sctx com dir =
+	let sign = Define.get_signature com.defines in
+	try
+		Hashtbl.find sctx.package_directories (sign,dir)
+	with Not_found ->
+		let cs = sctx.cs in
+		let changed = try
+			let time = stat dir in
+			let changed = try
+				cs#find_package_directory sign dir < time
+			with Not_found ->
+				ServerMessage.added_directory com "" dir;
+				true
+			in
+			cs#add_package_directory sign dir time;
+			changed
+		with Unix.Unix_error _ ->
+			cs#remove_package_directory sign dir;
+			false
+		in
+		Hashtbl.add sctx.package_directories (sign,dir) changed;
+		changed
 
 let get_typing_mode com m_extra =
 	let full_typing = com.is_macro_context
@@ -143,33 +191,85 @@ let check_module sctx com m_path m_extra p =
 			let cfile = cc#find_file fkey in
 			(* We must use the module path here because the file path is absolute and would cause
 				positions in the parsed declarations to differ. *)
-			let _,decls,_ = TypeloadParse.parse_module com m_path p in
+			let _,decls,_,_ = TypeloadParse.parse_module com m_path p in
 			cfile.c_decls <> decls
 		with Not_found ->
 			true
 	in
-	let check_module_shadowing paths m_path m_extra =
-		List.iter (fun dir ->
-			let file = (dir.c_path ^ (snd m_path)) ^ ".hx" in
-			if Sys.file_exists file then begin
+	(* A file written again with the same content is not a change. Contents sent with the request
+	   take precedence over the file, so they are never compared. *)
+	let unchanged_content m_path m_extra file time =
+		match m_extra.m_digest with
+		| Some digest when not (List.mem_assoc (Path.UniqueKey.lazy_key m_extra.m_file) com.file_contents)
+			&& (try Digest.file file = digest with Sys_error _ -> false) ->
+			ServerMessage.unchanged_content com "" file;
+			(* [m_extra] may be the copy of a binary module made for this request, which is not kept. *)
+			begin match Hashtbl.find_opt (com.cs#get_context m_extra.m_sign)#get_hxb m_path with
+				| Some mc when mc.mc_extra.m_time = m_extra.m_time -> mc.mc_extra.m_time <- time
+				| _ -> ()
+			end;
+			m_extra.m_time <- time;
+			true
+		| _ ->
+			false
+	in
+	(* Only the directory of the package of the module in a class path can hold a file shadowing it. *)
+	let check_module_shadowing com m_path m_extra =
+		let own_file = Path.UniqueKey.lazy_key m_extra.m_file in
+		let changed = get_changed_directories sctx com in
+		let pack_dir = String.concat "" (List.map (fun s -> s ^ "/") (fst m_path)) in
+		com.class_paths#iter (fun cp ->
+			let dir = cp#absolute_path ^ pack_dir in
+			let changed = if cp#path = "" then package_directory_changed sctx com dir else List.exists (fun cdir -> cdir.c_path = dir) changed in
+			let file = dir ^ (snd m_path) ^ ".hx" in
+			if changed && Sys.file_exists file then begin
 				let time = file_time file in
-				if time > m_extra.m_time then begin
+				(* The file of the module does not shadow it, unless its content changed. *)
+				if time > m_extra.m_time && not (com.part_scope.file_keys#get file = own_file && unchanged_content m_path m_extra file time) then begin
 					ServerMessage.module_path_changed com "" (m_path,m_extra,time,file);
 					raise (Dirty (Shadowed file))
 				end
 			end
-		) paths
+		)
+	in
+	let has_policy m_extra policy = List.mem policy m_extra.m_check_policy || match policy with
+		| NoFileSystemCheck when !ServerConfig.do_not_check_modules && com.display.dms_kind <> DMNone -> true
+		| _ -> false
+	in
+	(* With the watched file system view, the path of the module is resolved
+	   again: it must still give the file of the module. *)
+	let check_module_resolution com m_path m_extra =
+		match m_path with
+		| _,name when String.length name > 0 && name.[0] = '_' ->
+			()
+		| _ ->
+			try
+				let rfile = TypeloadParse.resolve_module_file com m_path (ref []) p in
+				let file = rfile.ClassPaths.file in
+				let time = file_time file in
+				if com.part_scope.file_keys#get file <> Path.UniqueKey.lazy_key m_extra.m_file
+					|| (has_policy m_extra NoFileSystemCheck && time > m_extra.m_time && not (unchanged_content m_path m_extra file time)) then begin
+					ServerMessage.module_path_changed com "" (m_path,m_extra,time,file);
+					raise (Dirty (Shadowed file))
+				end
+			with Not_found ->
+				()
+	in
+	let check_module_shadowing com m_path m_extra =
+		if !Vfs.mode = Vfs.Watched then
+			check_module_resolution com m_path m_extra
+		else
+			check_module_shadowing com m_path m_extra
 	in
 	let start_mark = sctx.compilation_step in
 	let unknown_state_modules = ref [] in
 	let rec check m_path m_extra =
 		let check_module_path () =
-			let directories = get_changed_directories sctx com in
 			match m_extra.m_kind with
 			| MFake | MImport -> () (* don't get classpath *)
 			| MExtern ->
 				(* if we have a file then this will override our extern type *)
-				check_module_shadowing directories m_path m_extra;
+				check_module_shadowing com m_path m_extra;
 				let rec loop = function
 					| [] ->
 						if sctx.verbose then print_endline ("No library file was found for " ^ s_type_path m_path); (* TODO *)
@@ -186,24 +286,22 @@ let check_module sctx com m_path m_extra p =
 				in
 				loop com.load_extern_type
 			| MCode ->
-				check_module_shadowing directories m_path m_extra
+				check_module_shadowing com m_path m_extra
 			| MMacro when com.is_macro_context ->
-				check_module_shadowing directories m_path m_extra
+				check_module_shadowing com m_path m_extra
 			| MMacro ->
 				begin match com.get_macros() with
 					| None ->
 						()
 					| Some mcom ->
-						check_module_shadowing (get_changed_directories sctx mcom) m_path m_extra
+						check_module_shadowing mcom m_path m_extra
 				end
 		in
-		let has_policy policy = List.mem policy m_extra.m_check_policy || match policy with
-			| NoFileSystemCheck when !ServerConfig.do_not_check_modules && com.display.dms_kind <> DMNone -> true
-			| _ -> false
-		in
+		let has_policy = has_policy m_extra in
 		let check_file () =
 			let file = Path.UniqueKey.lazy_path m_extra.m_file in
-			if file_time file <> m_extra.m_time then begin
+			let time = file_time file in
+			if time <> m_extra.m_time && not (unchanged_content m_path m_extra file time) then begin
 				if has_policy CheckFileContentModification && not (content_changed m_path file) then begin
 					ServerMessage.unchanged_content com "" file;
 				end else begin
@@ -351,10 +449,9 @@ class hxb_reader_api_server
 			let m,chunks = f_next mc.mc_chunks EOT in
 
 			(* We try to avoid reading expressions as much as possible, so we only do this for
-				 our current display file if we're in display mode. *)
-			(match typing_mode with
-			| FullTyping -> ignore(f_next chunks EOM)
-			| AllowPartialTyping -> delay PConnectField (fun () -> ignore(f_next chunks EOF)));
+				 our current display file if we're in display mode. Fields are read right away
+				 because nothing flushes a delayed read when we get here from a lazy type. *)
+			ignore(f_next chunks (match typing_mode with FullTyping -> EOM | AllowPartialTyping -> EOF));
 			incr com.request_scope.stats.s_modules_restored;
 			m
 		| BadBinaryModule (mc, reason) ->
@@ -370,10 +467,9 @@ class hxb_reader_api_server
 			m.m_extra.m_cache_state <- MSBad reason;
 
 			(* We try to avoid reading expressions as much as possible, so we only do this for
-				 our current display file if we're in display mode. *)
-			(match typing_mode with
-			| FullTyping -> ignore(f_next chunks EOM)
-			| AllowPartialTyping -> delay PConnectField (fun () -> ignore(f_next chunks EOF)));
+				 our current display file if we're in display mode. Fields are read right away
+				 because nothing flushes a delayed read when we get here from a lazy type. *)
+			ignore(f_next chunks (match typing_mode with FullTyping -> EOM | AllowPartialTyping -> EOF));
 			incr com.request_scope.stats.s_modules_restored;
 			m
 		| BadModule reason ->
@@ -531,9 +627,7 @@ and type_module sctx com delay mpath p =
 
 					(* We try to avoid reading expressions as much as possible, so we only do this for
 					   our current display file if we're in display mode. *)
-					(match typing_mode with
-					| FullTyping -> ignore(f_next chunks EOM)
-					| AllowPartialTyping -> delay PConnectField (fun () -> ignore(f_next chunks EOF)));
+					ignore(f_next chunks (match typing_mode with FullTyping -> EOM | AllowPartialTyping -> EOF));
 					incr com.request_scope.stats.s_modules_restored;
 					add_modules true m;
 				| Some reason ->
@@ -551,10 +645,34 @@ and type_module sctx com delay mpath p =
 	t();
 	m
 
+(* The directories of a context are listed from its first compilation, and
+   again when its class paths change. The watched view resolves the modules
+   again instead. *)
+let watch_directories sctx com =
+	let cs = sctx.cs in
+	let sign = Define.get_signature com.defines in
+	let class_path_strings = absolute_class_paths com in
+	(try
+		if (Hashtbl.find sctx.class_paths sign) <> class_path_strings then begin
+			ServerMessage.class_paths_changed com "";
+			Hashtbl.replace sctx.class_paths sign class_path_strings;
+			cs#clear_directories sign;
+			cs#clear_package_directories sign;
+			(cs#get_context sign)#set_initialized false;
+		end;
+	with Not_found ->
+		Hashtbl.add sctx.class_paths sign class_path_strings);
+	if !Vfs.mode <> Vfs.Watched then begin try
+		ignore (cs#find_directories sign)
+	with Not_found ->
+		ignore (get_changed_directories sctx com)
+	end
+
 let ensure_macro_setup sctx =
 	if not sctx.macro_context_setup then begin
 		sctx.macro_context_setup <- true;
 		MacroContext.setup();
+		MacroContext.on_macro_context_created := (fun mcom -> if sctx.is_server then watch_directories sctx mcom);
 	end
 
 let cleanup sctx =
@@ -580,22 +698,21 @@ let before_anything sctx ctx =
 	ensure_macro_setup sctx
 
 let after_target_init sctx com =
-	let cs = sctx.cs in
 	let sign = Define.get_signature com.defines in
 	ServerMessage.defines com "";
 	ServerMessage.signature com "" sign;
 	ServerMessage.display_position com "" (DisplayPosition.display_position#get);
-	let class_path_strings = com.class_paths#as_string_list in
-	try
-		if (Hashtbl.find sctx.class_paths sign) <> class_path_strings then begin
-			ServerMessage.class_paths_changed com "";
-			Hashtbl.replace sctx.class_paths sign class_path_strings;
-			cs#clear_directories sign;
-			(cs#get_context sign)#set_initialized false;
-		end;
-	with Not_found ->
-		Hashtbl.add sctx.class_paths sign class_path_strings;
-		()
+	watch_directories sctx com
+
+(* The directories of the class paths are listed once the server is back in
+   its own working directory: the absolute paths of the class paths added after
+   [after_target_init], like the one of a standalone display file, are resolved
+   before, also before a --cmd "cd dir" changes the working directory. *)
+let resolve_class_paths sctx com =
+	if sctx.is_server then begin
+		ignore (absolute_class_paths com);
+		Option.may (fun mcom -> ignore (absolute_class_paths mcom)) (com.get_macros())
+	end
 
 let after_save sctx com =
 	if sctx.is_server && not (Common.has_error_to_report com) then

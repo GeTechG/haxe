@@ -100,6 +100,10 @@ module Connect = struct
 end
 
 module SocketRequest = struct
+	(* Raised when a client connection ends or stalls before sending a complete request.
+	   The server drops that connection and keeps waiting. *)
+	exception Connection_aborted of string
+
 	let setup_client_stdin_forward overflow sin =
 		(* Set up stdin forwarding: create a pipe and a thread that reads
 		   from the client socket and writes to the pipe. *)
@@ -139,7 +143,7 @@ module SocketRequest = struct
 			try
 				let r = Unix.recv sin tmp 0 bufsize [] in
 				if r = 0 then
-					failwith "Incomplete request"
+					raise (Connection_aborted "Incomplete request")
 				else begin
 					ServerMessage.socket_message (Printf.sprintf "Reading %d bytes\n" r);
 					let rec find_null i = if i >= r then -1 else if Bytes.get tmp i = '\000' then i else find_null (i + 1) in
@@ -157,7 +161,7 @@ module SocketRequest = struct
 				end
 			with Unix.Unix_error((Unix.EWOULDBLOCK|Unix.EAGAIN),_,_) ->
 				if count = 100 then
-					failwith "Aborting inactive connection"
+					raise (Connection_aborted "Aborting inactive connection")
 				else begin
 					ServerMessage.socket_message "Waiting for data...";
 					ignore(Unix.select [] [] [] 0.05);
@@ -201,8 +205,14 @@ let process sctx request_scope request_args =
 	let curdir = Unix.getcwd () in
 	ServerMessage.arguments (Args.string_of_request_args request_args);
 	ServerCompilationContext.reset sctx;
-	Option.may (fun dir -> try Unix.chdir dir with _ -> ()) sctx.persistent_cwd;
-	let code = Std.finally (fun () -> Unix.chdir curdir) (HighLevel.entry sctx request_scope) request_args in
+	Vfs.begin_compilation ();
+	let code = Std.finally (fun () ->
+		Unix.chdir curdir;
+		Vfs.end_compilation ()
+	) (fun () ->
+		Option.may (fun dir -> try Unix.chdir dir with _ -> ()) sctx.persistent_cwd;
+		HighLevel.entry sctx request_scope request_args
+	) () in
 	ServerCompilationContext.run_delays sctx;
 	ServerMessage.stats request_scope.stats (Extc.time() -. t0);
 	code
@@ -396,6 +406,7 @@ let setup_server_context verbose is_server =
 (* The server main loop. Waits for the [accept] call to then process the sent compilation
    parameters through [process_params]. *)
 let wait_loop verbose accept =
+	if Sys.getenv_opt "HAXE_VFS" = Some "watch" then Vfs.mode := Vfs.Watched;
 	let sctx = setup_server_context verbose true in
 	let rq = RequestQueue.create () in
 	let worker = WorkerDomain.create sctx rq in
@@ -427,8 +438,12 @@ let wait_loop verbose accept =
 					| None -> parsed_args
 				in
 				RequestQueue.add rq parsed_args stdin (Option.map snd client) conn;
-			with Unix.Unix_error _ ->
+			with
+			| Unix.Unix_error _ ->
 				ServerMessage.socket_message "Connection Aborted";
+				conn.close()
+			| SocketRequest.Connection_aborted msg ->
+				ServerMessage.socket_message ("Connection Aborted: " ^ msg);
 				conn.close()
 			end;
 		done
@@ -470,6 +485,7 @@ let init_wait_socket ip port =
 		let stdin_ref = ref (make_closed_stdin ()) in
 		let read () =
 			let data = SocketRequest.read overflow sin bufsize in
+			close_in_noerr !stdin_ref;
 			stdin_ref := SocketRequest.setup_client_stdin_forward !overflow sin;
 			data
 		in

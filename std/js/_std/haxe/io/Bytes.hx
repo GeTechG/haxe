@@ -57,8 +57,12 @@ class Bytes {
 	}
 
 	public function fill(pos:Int, len:Int, value:Int):Void {
+		#if (js_es >= 6)
+		b.fill(value, pos, pos + len);
+		#else
 		for (i in 0...len)
 			set(pos++, value);
+		#end
 	}
 
 	public function sub(pos:Int, len:Int):Bytes {
@@ -68,6 +72,9 @@ class Bytes {
 	}
 
 	public function compare(other:Bytes):Int {
+		#if nodejs
+		return js.Syntax.code('Buffer.compare({0}, {1})', b, other.b);
+		#else
 		var b1 = b;
 		var b2 = other.b;
 		var len = (length < other.length) ? length : other.length;
@@ -75,6 +82,7 @@ class Bytes {
 			if (b1[i] != b2[i])
 				return b1[i] - b2[i];
 		return length - other.length;
+		#end
 	}
 
 	inline function initData():Void {

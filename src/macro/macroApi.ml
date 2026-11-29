@@ -2271,6 +2271,9 @@ let macro_api ccom get_api =
 			let cp = decode_string cp in
 			let path = Path.add_trailing_slash cp in
 			let cp = new ClassPath.directory_class_path path User in
+			(* Files are looked up from the working directory of the compiler, which
+			   is not the one of macros. *)
+			ignore cp#absolute_path;
 			com.class_paths#add cp;
 			(match com.get_macros() with
 			| Some(mcom) ->
@@ -2404,8 +2407,9 @@ let macro_api ccom get_api =
 		"include_file", vfun2 (fun file position ->
 			let file = decode_string file in
 			let position = decode_string position in
-			let file = if Sys.file_exists file then
-				file
+			let resolved = Vfs.resolve file in
+			let file = if Sys.file_exists resolved then
+				resolved
 			else try Common.find_file (ccom()) file with
 				| Not_found ->
 					failwith ("unable to find file for inclusion: " ^ file)

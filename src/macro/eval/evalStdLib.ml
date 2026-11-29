@@ -628,7 +628,7 @@ module StdContext = struct
 	let register data = plugin_data := Some data
 
 	let loadPlugin = vfun1 (fun filePath ->
-		let filePath = decode_string filePath in
+		let filePath = Vfs.resolve (decode_string filePath) in
 		let filePath = Dynlink.adapt_filename filePath in
 		if PMap.mem filePath !plugins then
 			PMap.find filePath !plugins
@@ -989,9 +989,12 @@ module StdEReg = struct
 	)
 end
 
+let decode_path v = Vfs.resolve (decode_string v)
+
 module StdFile = struct
 	let create_out path binary flags =
-		let path = decode_string path in
+		let path = decode_path path in
+		Vfs.invalidate path;
 		let binary = match binary with
 			| VTrue | VNull -> true
 			| _ -> false
@@ -1010,6 +1013,7 @@ module StdFile = struct
 			let ch = open_out_bin path in
 			output_string ch content;
 			close_out ch;
+			Vfs.invalidate path;
 			vnull
 		with Sys_error s ->
 			exc_string s
@@ -1023,17 +1027,17 @@ module StdFile = struct
 	)
 
 	let getBytes = vfun1 (fun path ->
-		let path = decode_string path in
+		let path = decode_path path in
 		try encode_bytes (Bytes.unsafe_of_string (Std.input_file ~bin:true path)) with Sys_error _ -> exc_string ("Could not read file " ^ path)
 	)
 
 	let getContent = vfun1 (fun path ->
-		let path = decode_string path in
+		let path = decode_path path in
 		try ((create_unknown (Std.input_file ~bin:true path))) with Sys_error _ -> exc_string ("Could not read file " ^ path)
 	)
 
 	let read = vfun2 (fun path binary ->
-		let path = decode_string path in
+		let path = decode_path path in
 		let binary = match binary with
 			| VTrue | VNull -> true
 			| _ -> false
@@ -1046,13 +1050,13 @@ module StdFile = struct
 	)
 
 	let saveBytes = vfun2 (fun path bytes ->
-		let path = decode_string path in
+		let path = decode_path path in
 		let bytes = decode_bytes bytes in
 		write_out path (Bytes.unsafe_to_string bytes)
 	)
 
 	let saveContent = vfun2 (fun path content ->
-		let path = decode_string path in
+		let path = decode_path path in
 		let content = decode_string content in
 		write_out path content
 	)
@@ -1205,36 +1209,39 @@ module StdFileSystem = struct
 		else remove_trailing_slash s
 
 	let createDirectory = vfun1 (fun path ->
-		catch_unix_error Path.mkdir_from_path_unix_err (Path.add_trailing_slash (decode_string path));
+		catch_unix_error Path.mkdir_from_path_unix_err (Path.add_trailing_slash (decode_path path));
+		Vfs.invalidate (decode_path path);
 		vnull
 	)
 
 	let deleteDirectory = vfun1 (fun path ->
-		catch_unix_error Unix.rmdir (decode_string path);
+		catch_unix_error Unix.rmdir (decode_path path);
+		Vfs.invalidate (decode_path path);
 		vnull
 	)
 
 	let deleteFile = vfun1 (fun path ->
-		(try Sys.remove (decode_string path) with Sys_error s -> exc_string s);
+		(try Sys.remove (decode_path path) with Sys_error s -> exc_string s);
+		Vfs.invalidate (decode_path path);
 		vnull
 	)
 
 	let exists = vfun1 (fun path ->
-		let b = try Sys.file_exists (patch_path (decode_string path)) with Sys_error _ -> false in
+		let b = try Sys.file_exists (patch_path (decode_path path)) with Sys_error _ -> false in
 		vbool b
 	)
 
 	let fullPath = vfun1 (fun relPath ->
-		try create_unknown (Extc.get_full_path (decode_string relPath)) with exc -> exc_string (Printexc.to_string exc)
+		try create_unknown (Extc.get_full_path (decode_path relPath)) with exc -> exc_string (Printexc.to_string exc)
 	)
 
 	let isDirectory = vfun1 (fun dir ->
-		let b = try Sys.is_directory (patch_path(decode_string dir)) with Sys_error _ -> false in
+		let b = try Sys.is_directory (patch_path(decode_path dir)) with Sys_error _ -> false in
 		vbool b
 	)
 
 	let readDirectory = vfun1 (fun dir ->
-		let dir = decode_string dir in
+		let dir = decode_path dir in
 		let d = try
 			if not (Sys.is_directory (patch_path dir)) then exc_string "No such directory";
 			Sys.readdir dir
@@ -1245,12 +1252,14 @@ module StdFileSystem = struct
 	)
 
 	let rename = vfun2 (fun path newPath ->
-		(try Sys.rename (decode_string path) (decode_string newPath) with Sys_error s -> exc_string s);
+		(try Sys.rename (decode_path path) (decode_path newPath) with Sys_error s -> exc_string s);
+		Vfs.invalidate (decode_path path);
+		Vfs.invalidate (decode_path newPath);
 		vnull
 	)
 
 	let stat = vfun1 (fun path ->
-		let s = catch_unix_error Unix.stat (patch_path (decode_string path)) in
+		let s = catch_unix_error Unix.stat (patch_path (decode_path path)) in
 		encode_obj [
 			key_gid,vint s.st_gid;
 			key_uid,vint s.st_uid;
@@ -1441,10 +1450,12 @@ module CountingSemaphore = struct
 	(* Uncontended locking goes through trylock, whose binding does not release
 	   the OCaml runtime lock. Only a contended lock takes the blocking path,
 	   which releases it around uv_mutex_lock. *)
-	let lock_mutex lock =
-		match Luv.Mutex.trylock lock.lmutex with
+	let lock_luv_mutex mutex =
+		match Luv.Mutex.trylock mutex with
 		| Ok () -> ()
-		| Error _ -> Luv.Mutex.lock lock.lmutex
+		| Error _ -> Luv.Mutex.lock mutex
+
+	let lock_mutex lock = lock_luv_mutex lock.lmutex
 
 	(* Windows converts the timeout of uv_cond_timedwait to a DWORD of
 	   milliseconds, so a single wait is limited to about 24 days. Longer
@@ -1834,7 +1845,7 @@ module StdMath = struct
 
 	let abs = vfun1 (fun v ->
 		match v with
-		| VInt32 i -> vint32 (Int32.abs i)
+		| VInt i -> vint (abs i)
 		| VFloat f -> vfloat (abs_float f)
 		| _ -> unexpected_value v "number"
 	)
@@ -1843,15 +1854,15 @@ module StdMath = struct
 	let asin = vfun1 (fun v -> vfloat (asin (num v)))
 	let atan = vfun1 (fun v -> vfloat (atan (num v)))
 	let atan2 = vfun2 (fun a b -> vfloat (atan2 (num a) (num b)))
-	let ceil = vfun1 (fun v -> match v with VInt32 _ -> v | _ -> vint32 (to_int (ceil (num v))))
+	let ceil = vfun1 (fun v -> match v with VInt _ -> v | _ -> vint32 (to_int (ceil (num v))))
 	let cos = vfun1 (fun v -> vfloat (cos (num v)))
 	let exp = vfun1 (fun v -> vfloat (exp (num v)))
 	let fceil = vfun1 (fun v -> vfloat (Stdlib.ceil (num v)))
 	let ffloor = vfun1 (fun v -> vfloat (Stdlib.floor (num v)))
-	let floor = vfun1 (fun v -> match v with VInt32 _ -> v | _ -> vint32 (to_int (floor (num v))))
+	let floor = vfun1 (fun v -> match v with VInt _ -> v | _ -> vint32 (to_int (floor (num v))))
 	let fround = vfun1 (fun v -> vfloat (Stdlib.floor (num v +. 0.5)))
 	let isFinite = vfun1 (fun v -> vbool (match v with VFloat f -> f <> infinity && f <> neg_infinity && f = f | _ -> true))
-	let isNaN = vfun1 (fun v -> vbool (match v with VFloat f -> f <> f | VInt32 _ -> false | _ -> true))
+	let isNaN = vfun1 (fun v -> vbool (match v with VFloat f -> f <> f | VInt _ -> false | _ -> true))
 	let log = vfun1 (fun v -> vfloat (Stdlib.log (num v)))
 
 	let max = vfun2 (fun a b ->
@@ -1868,7 +1879,7 @@ module StdMath = struct
 
 	let pow = vfun2 (fun a b -> vfloat ((num a) ** (num b)))
 	let random = vfun0 (fun () -> vfloat (Random.State.float random 1.))
-	let round = vfun1 (fun v -> match v with VInt32 _ -> v | _ -> vint32 (to_int (Stdlib.floor (num v +. 0.5))))
+	let round = vfun1 (fun v -> match v with VInt _ -> v | _ -> vint32 (to_int (Stdlib.floor (num v +. 0.5))))
 	let sin = vfun1 (fun v -> vfloat (sin (num v)))
 
 	let sqrt = vfun1 (fun v ->
@@ -1946,36 +1957,94 @@ module StdCondition = struct
 		| VInstance {ikind=ICondition cond} -> cond
 		| _ -> unexpected_value vthis "Condition"
 
+	let create () =
+		let c = {
+			cond = CountingSemaphore.luv_ok "Condition.init" (Luv.Condition.init ());
+			cmutex = CountingSemaphore.luv_ok "Mutex.init" (Luv.Mutex.init ());
+			cowner = Atomic.make (-1);
+		} in
+		Gc.finalise (fun c ->
+			Luv.Condition.destroy c.cond;
+			Luv.Mutex.destroy c.cmutex
+		) c;
+		c
+
+	let current () = current_thread_id (get_ctx())
+
+	let check_owner c what =
+		if Atomic.get c.cowner <> current () then
+			exc_string (Printf.sprintf "Condition.%s: the mutex is not held by the current thread" what)
+
 	let acquire = vifun0 (fun vthis ->
-		let cond = this vthis in
-		Mutex.lock cond.cmutex;
+		let c = this vthis in
+		let id = current () in
+		if Atomic.get c.cowner = id then
+			exc_string "Condition.acquire: the mutex is already held by the current thread";
+		CountingSemaphore.lock_luv_mutex c.cmutex;
+		Atomic.set c.cowner id;
 		vnull
 	)
 
 	let tryAcquire = vifun0 (fun vthis ->
-		let cond = this vthis in
-		vbool (Mutex.try_lock cond.cmutex);
+		let c = this vthis in
+		let id = current () in
+		(* not recursive, also on Windows where the libuv mutex would be *)
+		if Atomic.get c.cowner = id then
+			vfalse
+		else match Luv.Mutex.trylock c.cmutex with
+			| Ok () ->
+				Atomic.set c.cowner id;
+				vtrue
+			| Error _ ->
+				vfalse
 	)
 
 	let release = vifun0 (fun vthis ->
-		let cond = this vthis in
-		Mutex.unlock cond.cmutex;
+		let c = this vthis in
+		check_owner c "release";
+		Atomic.set c.cowner (-1);
+		Luv.Mutex.unlock c.cmutex;
 		vnull
 	)
 
 	let wait = vifun0 (fun vthis ->
 		let c = this vthis in
-		Condition.wait c.cond c.cmutex;
+		check_owner c "wait";
+		let id = current () in
+		Atomic.set c.cowner (-1);
+		Luv.Condition.wait c.cond c.cmutex;
+		Atomic.set c.cowner id;
 		vnull
 	)
 
+	let timedWait = vifun1 (fun vthis timeout ->
+		let c = this vthis in
+		check_owner c "timedWait";
+		let id = current () in
+		let timeout = num timeout in
+		(* also catches NaN *)
+		if not (timeout > 0.) then
+			vfalse
+		else begin
+			let capped = timeout > CountingSemaphore.max_single_wait in
+			let timeout = if capped then CountingSemaphore.max_single_wait else timeout in
+			Atomic.set c.cowner (-1);
+			let result = Luv.Condition.timedwait c.cond c.cmutex (int_of_float (timeout *. 1e9)) in
+			Atomic.set c.cowner id;
+			match result with
+			| Ok () -> vtrue
+			(* a capped wait did not reach the requested timeout, so it counts as a spurious wakeup *)
+			| Error _ -> vbool capped
+		end
+	)
+
 	let signal = vifun0 (fun vthis ->
-		Condition.signal (this vthis).cond;
+		Luv.Condition.signal (this vthis).cond;
 		vnull
 	)
 
 	let broadcast = vifun0 (fun vthis ->
-		Condition.broadcast (this vthis).cond;
+		Luv.Condition.broadcast (this vthis).cond;
 		vnull
 	)
 end
@@ -2238,6 +2307,8 @@ module StdSocket = struct
 		let this = this vthis in
 		let host = decode_i32 host in
 		let port = decode_int port in
+		if not Globals.is_windows then
+			catch_unix_error (Unix.setsockopt this SO_REUSEADDR) true;
 		catch_unix_error (Unix.bind this) (ADDR_INET (StdHost.int32_addr host,port));
 		vnull
 	)
@@ -2311,7 +2382,7 @@ module StdSocket = struct
 		let read = List.map pair (decode_optional_array read) in
 		let write = List.map pair (decode_optional_array write) in
 		let others = List.map pair (decode_optional_array others) in
-		let timeout = match timeout with VNull -> 0. | VInt32 i -> Int32.to_float i | VFloat f -> f | _ -> unexpected_value timeout "number" in
+		let timeout = match timeout with VNull -> 0. | VInt i -> float_of_int i | VFloat f -> f | _ -> unexpected_value timeout "number" in
 		let read',write',others' = catch_unix_error (Unix.select (List.map fst read) (List.map fst write) (List.map fst others)) timeout in
 		let read = List.map (fun sock -> List.assq sock read) read' in
 		let write = List.map (fun sock -> List.assq sock write) write' in
@@ -2354,7 +2425,7 @@ module StdSocket = struct
 
 	let setTimeout = vifun1 (fun vthis timeout ->
 		let this = this vthis in
-		let timeout = match timeout with VNull -> 0. | VInt32 i -> Int32.to_float i | VFloat f -> f | _ -> unexpected_value timeout "number" in
+		let timeout = match timeout with VNull -> 0. | VInt i -> float_of_int i | VFloat f -> f | _ -> unexpected_value timeout "number" in
 		let timeout = timeout *. 1000. in
 		catch_unix_error (fun () ->
 			Unix.setsockopt_float this SO_RCVTIMEO timeout;
@@ -2532,7 +2603,7 @@ module StdString = struct
 			begin
 				let c_len = match len with
 					| VNull -> (cl_this - c_pos)
-					| VInt32 i -> Int32.to_int i
+					| VInt i -> i
 					| _ -> unexpected_value len "int"
 				in
 				let c_len =
@@ -2613,7 +2684,7 @@ module StdStringBuf = struct
 		let c_pos = decode_int pos in
 		let c_len = match len with
 			| VNull -> s.slength - c_pos
-			| VInt32 i -> Int32.to_int i
+			| VInt i -> i
 			| _ -> unexpected_value len "int"
 		in
 		if c_len > 0 then begin
@@ -2773,10 +2844,6 @@ end
    the client sent it: Sys reads and changes it instead of the environment of the server. *)
 let client_env : (string * string) list option ref = ref None
 
-(* The same as the environment to start a process of the request with *)
-let client_env_array () =
-	Option.map (fun env -> Array.of_list (List.map (fun (k,v) -> k ^ "=" ^ v) env)) !client_env
-
 (* Windows finds a variable whatever the case of its name *)
 let same_env_name a b =
 	if Sys.win32 then String.uppercase_ascii a = String.uppercase_ascii b else a = b
@@ -2791,7 +2858,7 @@ module StdSys = struct
 
 	let _command = vfun1 (fun cmd ->
 		let cmd = decode_string cmd in
-		vint (((get_ctx()).curapi.get_com()).run_command cmd)
+		vint (((get_ctx()).curapi.get_com()).run_command ?cwd:(Atomic.get Vfs.macro_cwd) cmd)
 	)
 
 	let cpuTime = vfun0 (fun () -> vfloat (Sys.time()))
@@ -2820,7 +2887,7 @@ module StdSys = struct
 	)
 
 	let getCwd = vfun0 (fun () ->
-		let dir = catch_unix_error Unix.getcwd() in
+		let dir = catch_unix_error Vfs.getcwd () in
 		let l = String.length dir in
 		if l = 0 then
 			encode_string "./"
@@ -2875,7 +2942,7 @@ module StdSys = struct
 	)
 
 	let setCwd = vfun1 (fun s ->
-		catch_unix_error Unix.chdir (decode_string s);
+		catch_unix_error Vfs.setcwd (decode_string s);
 		vnull
 	)
 
@@ -3236,7 +3303,7 @@ module StdType = struct
 		let ctx = (get_ctx()) in
 		let rec loop v = match v with
 			| VNull -> 0,[||]
-			| VInt32 _ -> 1,[||]
+			| VInt _ -> 1,[||]
 			| VInt64 _ | VUInt64 _ -> 2,[||]
 			| VFloat _ -> 3,[||]
 			| VTrue | VFalse -> 4,[||]
@@ -3546,7 +3613,7 @@ let init_constructors builtins =
 					| VArray va -> Some (Array.map decode_string (Array.sub va.avalues 0 va.alength))
 					| _ -> unexpected_value args "array"
 				in
-				let proc = process_catch (fun () -> Process.run ?env:(client_env_array()) cmd args) () in
+				let proc = process_catch (fun () -> Process.run ?cwd:(Atomic.get Vfs.macro_cwd) ?environment:!client_env cmd args) () in
 				encode_instance key_sys_io__Process_NativeProcess ~kind:(IProcess proc)
 			| _ -> die "" __LOC__
 		);
@@ -3592,10 +3659,7 @@ let init_constructors builtins =
 		);
 	add key_sys_net_Condition
 		(fun _ ->
-			let cond = {
-				cond = Condition.create ();
-				cmutex = Mutex.create ();
-			} in
+			let cond = StdCondition.create () in
 			encode_instance key_sys_net_Condition ~kind:(ICondition cond)
 		);
 	add key_sys_net_Lock
@@ -3887,6 +3951,7 @@ let init_standard_library builtins =
 		"tryAcquire",StdCondition.tryAcquire;
 		"release",StdCondition.release;
 		"wait",StdCondition.wait;
+		"timedWait",StdCondition.timedWait;
 		"signal",StdCondition.signal;
 		"broadcast",StdCondition.broadcast;
 	];

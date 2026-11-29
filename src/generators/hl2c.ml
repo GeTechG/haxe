@@ -164,8 +164,8 @@ let s_comp = function
 	| CNeq -> "!="
 
 let core_types =
-	let vp = { vfields = [||]; vindex = PMap.empty } in
-	let ep = { ename = ""; eid = 0; eglobal = None; efields = [||] } in
+	let vp = mk_virtual () in
+	let ep = { ename = ""; eid = 0; eglobal = None; efields = [||]; eparams = [||] } in
 	[HVoid;HUI8;HUI16;HI32;HI64;HF32;HF64;HBool;HBytes;HDyn;HFun ([],HVoid);HObj null_proto;HArray HDyn;HType;HRef HVoid;HVirtual vp;HDynObj;HAbstract ("",0);HEnum ep;HMethod ([],HVoid);HStruct null_proto]
 
 let tname str =
@@ -310,9 +310,12 @@ let define ctx s =
 
 let rec define_type gctx ctx t =
 	match t with
-	| HVoid | HUI8 | HUI16 | HI32 | HI64 | HF32 | HF64 | HBool | HBytes | HDyn | HArray _ | HType | HDynObj | HNull _ | HRef _ | HGUID -> ()
+	| HVoid | HUI8 | HUI16 | HI32 | HI64 | HF32 | HF64 | HBool | HBytes | HDyn | HArray _ | HType | HDynObj | HNull _ | HGUID -> ()
 	| HAbstract _ ->
 		define ctx "#include <hl/natives.h>";
+	| HRef t ->
+		(* a pointer to the C type of [t] (hl.Ref<String> is String* ) *)
+		define_type gctx ctx t
 	| HFun (args,ret) | HMethod (args,ret) ->
 		List.iter (define_type gctx ctx) args;
 		define_type gctx ctx ret
@@ -327,10 +330,18 @@ let rec define_type gctx ctx t =
 	| HEnum _ | HObj _ | HStruct _ | HVirtual _ ->
 		()
 
+let define_proto_compat ctx =
+	define ctx "#ifndef hl_vobj_proto\n#define hl_vobj_proto(t) ((t)->vobj_proto)\n#define hl_type_proto_slots(nproto) 1\n#endif"
+
 let type_value gctx ctx t =
 	let n = type_name gctx t in
-	define ctx (sprintf "extern hl_type %s;" n);
-	"&" ^ n
+	match t with
+	| HObj _ | HStruct _ ->
+		define ctx (sprintf "extern hl_type %s[];" n);
+		n
+	| _ ->
+		define ctx (sprintf "extern hl_type %s;" n);
+		"&" ^ n
 
 let enum_constr_type gctx ctx e i =
 	define_type gctx ctx (HEnum e);
@@ -387,13 +398,7 @@ let close_file ctx =
 	Hashtbl.clear ctx.hdefines;
 	Hashtbl.clear ctx.defined_funs;
 	Buffer.reset ctx.out;
-	let fpath = ctx.dir ^ "/" ^ ctx.curfile in
-	let fcontent = (try Std.input_file ~bin:true fpath with _ -> "") in
-	if fcontent <> str then begin
-		let ch = open_out_bin fpath in
-		output_string ch str;
-		close_out ch;
-	end
+	Common.write_file_if_changed (ctx.dir ^ "/" ^ ctx.curfile) str
 
 let define_global gctx ctx g =
 	let t = gctx.hlcode.globals.(g) in
@@ -679,7 +684,8 @@ let generate_function gctx ctx f =
 		| o :: args ->
 			match rtype o with
 			| HObj _ | HStruct _ ->
-				let vfun = cast_fun (sprintf "%s->$type->vobj_proto[%d]" (reg o) fid) (rtype o :: List.map rtype args) (rtype r) in
+				define_proto_compat ctx;
+				let vfun = cast_fun (sprintf "hl_vobj_proto(%s->$type)[%d]" (reg o) fid) (rtype o :: List.map rtype args) (rtype r) in
 				sexpr "%s%s(%s)" (rassign r (rtype r)) vfun (String.concat "," (List.map reg (o::args)))
 			| HVirtual vp ->
 				let rt = rtype r in
@@ -796,8 +802,10 @@ let generate_function gctx ctx f =
 			) opts
 	in
 
+	let trap_pops = ref 0 in
 	Array.iteri (fun i op ->
 		flush_options i;
+		(match op with OEndTrap _ | ONop _ -> () | _ -> trap_pops := 0);
 		let label delta =
 			let addr = delta + i + 1 in
 			let label = label addr in
@@ -984,7 +992,8 @@ let generate_function gctx ctx f =
 			(match rtype o with
 			| HObj p ->
 				let ft = gctx.ftable.(p.pvirtuals.(m)) in
-				let s = sprintf "%s->$type->vobj_proto[%d]" (reg o) m in
+				define_proto_compat ctx;
+				let s = sprintf "hl_vobj_proto(%s->$type)[%d]" (reg o) m in
 				sexpr "%s = hl_alloc_closure_ptr(%s,%s,%s)" (reg r) (type_value ctx (HFun(ft.fe_args,ft.fe_ret))) s (reg o)
 			| _ ->
 				todo())
@@ -1169,8 +1178,8 @@ let generate_function gctx ctx f =
 			sexpr "hl_trap(trap$%d,%s,%s)" !trap_depth (reg r) (label d);
 			incr trap_depth
 		| OEndTrap b ->
-			sexpr "hl_endtrap(trap$%d)" (!trap_depth - 1);
-			if b then decr trap_depth;
+			sexpr "hl_endtrap(trap$%d)" (!trap_depth - 1 - !trap_pops);
+			if b then decr trap_depth else incr trap_pops;
 		| OAssert _ ->
 			sexpr "hl_assert()"
 		| ORefData (r,d) ->
@@ -1250,8 +1259,44 @@ let make_types_idents htypes =
 				td
 	in
 	let hashes = Hashtbl.create 0 in
+	(* the description written out canonically, whatever the sharing of its values *)
+	let canonical d =
+		let b = Buffer.create 64 in
+		let str s = Buffer.add_string b (string_of_int (String.length s)); Buffer.add_char b ':'; Buffer.add_string b s in
+		let rec ser stack d =
+			match d with
+			| DSimple (HArray t) -> Buffer.add_char b 'A'; ser stack (make_desc t)
+			| DSimple (HRef t) -> Buffer.add_char b 'R'; ser stack (make_desc t)
+			| DSimple (HNull t) -> Buffer.add_char b 'N'; ser stack (make_desc t)
+			| DSimple t -> Buffer.add_char b 'S'; str (tstr t)
+			| DFun (tl,r,closure) ->
+				Buffer.add_char b (if closure then 'F' else 'M');
+				Buffer.add_string b (string_of_int (List.length tl));
+				List.iter (ser stack) tl;
+				ser stack r
+			| DNamed n -> Buffer.add_char b 'T'; str n
+			| DVirtual arr ->
+				let rec index i = function
+					| [] -> None
+					| a :: l -> if a == arr then Some i else index (i + 1) l
+				in
+				begin match index 0 stack with
+				| Some i -> Buffer.add_char b '^'; Buffer.add_string b (string_of_int i)
+				| None ->
+					Buffer.add_char b 'V';
+					Buffer.add_string b (string_of_int (Array.length arr));
+					Array.iter (fun (f,d) -> str f; ser (arr :: stack) d) arr
+				end
+			| DContext arr ->
+				Buffer.add_char b 'C';
+				Buffer.add_string b (string_of_int (Array.length arr));
+				Array.iter (ser stack) arr
+		in
+		ser [] d;
+		Buffer.contents b
+	in
 	let make_sign d =
-		let dig = Digest.to_hex (Digest.bytes (Marshal.to_bytes d [Marshal.Closures])) in
+		let dig = Digest.to_hex (Digest.string (canonical d)) in
 		let h = String.sub dig 0 7 in
 		let h = if Hashtbl.mem hashes h then dig else h in
 		Hashtbl.add hashes h ();
@@ -1440,8 +1485,15 @@ let make_modules ctx all_types =
 		m.m_functions <- get_deps [] m.m_functions
 	) !all_modules;
 	let contexts = ref PMap.empty in
+	(* the wrappers are generated by each class: several can have the same type *)
+	let wrap_names = Hashtbl.create 0 in
 	Array.iter (fun f ->
-		if f.fe_module = None && ExtString.String.starts_with f.fe_name "fun$" then f.fe_name <- "wrap" ^ type_name ctx (match f.fe_decl with None -> Globals.die "" __LOC__ | Some f -> f.ftype);
+		if f.fe_module = None && ExtString.String.starts_with f.fe_name "fun$" then begin
+			let name = "wrap" ^ type_name ctx (match f.fe_decl with None -> Globals.die "" __LOC__ | Some f -> f.ftype) in
+			let k = try Hashtbl.find wrap_names name with Not_found -> 0 in
+			Hashtbl.replace wrap_names name (k + 1);
+			f.fe_name <- if k = 0 then name else name ^ "_" ^ string_of_int k
+		end;
 		(* assign context to function module *)
 		match f.fe_args with
 		| (HEnum e) as t :: _ when e.ename = "" ->
@@ -1697,14 +1749,17 @@ let write_c com file (code:code) gnames num_domains =
 	(
 	let ctx = open_file gctx "hl/types.c" in
 	let line = linec ctx and sexpr fmt = Printf.ksprintf (exprc ctx) fmt in
-	let type_value ctx t = "&" ^ type_name ctx t in (* no auto import *)
+	let type_value ctx t = (match t with HObj _ | HStruct _ -> "" | _ -> "&") ^ type_name ctx t in (* no auto import *)
 	define ctx "#define HLC_BOOT";
 	define ctx "#include <hlc.h>";
+	define_proto_compat ctx;
 	line "// Types values";
 	Array.iteri (fun i t ->
 		match t with
 		| HMethod _ | HFun _ | HVirtual _ ->
 			sexpr "hl_type %s = { %s } /* %s */" (type_name gctx t) (type_id t) (tstr t);
+		| HObj o | HStruct o ->
+			sexpr "hl_type %s[hl_type_proto_slots(%d)] = {{ %s }}" (type_name gctx t) (Array.length o.pvirtuals) (type_id t);
 		| _ ->
 			sexpr "hl_type %s = { %s }" (type_name gctx t) (type_id t);
 	) all_types;
@@ -1817,7 +1872,7 @@ let write_c com file (code:code) gnames num_domains =
 	sexpr "fdump(&ntypes,4)";
 	let fcount = ref 0 in
 	Array.iter (fun t ->
-		sexpr "t = &%s; fdump(&t, sizeof(void*))" (type_name gctx t);
+		sexpr "t = %s; fdump(&t, sizeof(void*))" (type_value gctx t);
 		(match t with
 		| HFun _ -> incr fcount
 		| _ -> ());
@@ -1849,7 +1904,7 @@ let write_c com file (code:code) gnames num_domains =
 			| Some g ->
 				define_global gctx ctx g;
 				sexpr "obj%s.global_value = (void**)&%s" name gnames.(g));
-			sexpr "%s.obj = &obj%s" name name
+			sexpr "%s->obj = &obj%s" name name
 		| HNull r | HRef r | HPacked r ->
 			sexpr "%s.tparam = %s" (type_name gctx t) (type_value gctx r)
 		| HEnum e ->
@@ -1898,7 +1953,8 @@ let write_c com file (code:code) gnames num_domains =
 		(* add cfiles in deterministic order *)
 		if m.m_functions <> [] then save_cfile gctx (m.m_name ^ ".c")
 	) modules;
-	Parallel.run_parallel_for num_domains (Array.length modules) (fun idx ->
+	ignore num_domains;
+	Parallel.run_with_pool com.Gctx.pool (fun pool -> Parallel.ParallelArray.iter pool (fun idx ->
 		let m = modules.(idx) in
 		let defined_types = ref PMap.empty in
 		if m.m_types <> [] then begin
@@ -1925,7 +1981,7 @@ let write_c com file (code:code) gnames num_domains =
 			List.iter (fun fe -> match fe.fe_decl with None -> () | Some f -> generate_function gctx ctx f) funcs;
 			close_file ctx;
 		end;
-	);
+	) (Array.init (Array.length modules) (fun i -> i)));
 	);
 
 	(
@@ -1961,7 +2017,10 @@ let write_c com file (code:code) gnames num_domains =
 	line "";
 	line "void hl_init_hashes() {";
 	block ctx;
-	List.iter (fun i -> sexpr "hl_hash((vbyte*)%s)" (string gctx ctx i)) (List.rev gctx.hash_cache_list);
+	(* in the order of the strings, unless two hashes collided *)
+	let collided = Hashtbl.length gctx.hash_mem <> List.length gctx.hash_cache_list || Hashtbl.fold (fun sid h acc -> acc || h <> hl_hash gctx.hlcode.strings.(sid)) gctx.hash_cache false in
+	let sids = if collided then List.rev gctx.hash_cache_list else List.sort compare gctx.hash_cache_list in
+	List.iter (fun i -> sexpr "hl_hash((vbyte*)%s)" (string gctx ctx i)) sids;
 	unblock ctx;
 	line "}";
 	close_file ctx;

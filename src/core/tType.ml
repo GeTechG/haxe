@@ -433,6 +433,7 @@ and module_def_extra = {
 	m_display : module_def_display;
 	mutable m_check_policy : module_check_policy list;
 	mutable m_time : float;
+	mutable m_digest : Digest.t option;
 	mutable m_cache_state : module_cache_state;
 	mutable m_added : int;
 	mutable m_checked : int;
@@ -532,15 +533,17 @@ type flag_tclass_field =
 	| CfNoLookup (* Field cannot be accessed by-name. *)
 	| CfAbstractConstructor
 	| CfNoExpr (* Marker for abstract fields which have no expression *)
+	| CfStructurallyUsed (* Set by the typer when the field unifies with a structure *)
 
 (* Order has to match declaration for printing*)
 let flag_tclass_field_names = [
-	"CfPublic";"CfStatic";"CfExtern";"CfFinal";"CfModifiesThis";"CfOverride";"CfAbstract";"CfOverload";"CfImpl";"CfEnum";"CfGeneric";"CfDefault";"CfPostProcessed";"CfUsed";"CfMaybeUsed";"CfNoLookup";"CfAbstractConstructor";"CfNoExpr"
+	"CfPublic";"CfStatic";"CfExtern";"CfFinal";"CfModifiesThis";"CfOverride";"CfAbstract";"CfOverload";"CfImpl";"CfEnum";"CfGeneric";"CfDefault";"CfPostProcessed";"CfUsed";"CfMaybeUsed";"CfNoLookup";"CfAbstractConstructor";"CfNoExpr";"CfStructurallyUsed"
 ]
 
 type flag_tenum =
 	| EnExtern
 	| EnExcluded (* Marker for exclude macro, turned into EnExtern during filters *)
+	| EnUsed (* Marker for DCE *)
 
 type flag_tvar =
 	| VCaptured

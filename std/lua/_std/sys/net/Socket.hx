@@ -68,10 +68,10 @@ class Socket {
 
 	var custom:Dynamic;
 
-	var _socket:LuaSocket;
+	var _socket:Null<LuaSocket>;
 
 	var blocking = false;
-	var timeout = null;
+	var timeout:Null<Float> = null;
 
 	public function new():Void {}
 
@@ -86,7 +86,8 @@ class Socket {
 	}
 
 	public function close():Void {
-		_socket.close();
+		if (_socket != null)
+			_socket.close();
 	}
 
 	public function read():String {
@@ -128,6 +129,9 @@ class Socket {
 
 	public function bind(host:Host, port:Int):Void {
 		final master = getTcpMaster();
+		// like the other targets, so a port can be bound again while connections on it are in TIME_WAIT
+		if (Sys.systemName() != "Windows")
+			master.setoption(ReuseAddress, true);
 		master.bind(host.host, port);
 	}
 

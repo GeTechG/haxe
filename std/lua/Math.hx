@@ -64,7 +64,7 @@ extern class Math {
 	**/
 	static function asin(x:Float):Float;
 
-	#if (lua_ver <= 5.2 || luajit)
+	#if (lua_ver <= 5.2 || lua_jit)
 	/**
 		Returns the arc tangent of y/x (in radians), using the signs of both arguments to find the quadrant of the result. It also handles correctly the case of x being zero.
 
@@ -142,7 +142,7 @@ extern class Math {
 	/**
 		Returns two numbers, the integral part of x and the fractional part of x.
 	**/
-	static function modf(x:Float):Float;
+	static function modf(x:Float):MathModfResult;
 
 	/**
 		Returns the remainder of the division of x by y that rounds the quotient towards zero.
@@ -237,4 +237,9 @@ extern class Math {
 @:multiReturn extern class MathFrexpResult {
 	var m:Float;
 	var e:Int;
+}
+
+@:multiReturn extern class MathModfResult {
+	var integer:Float;
+	var fraction:Float;
 }
