@@ -70,9 +70,12 @@ class Hl {
 			return false;
 		// CMake writes the list of installed files after a successful install.
 		final manifest = try File.getContent(hlInstallManifest) catch (_:Dynamic) return false;
+		final prefix = Path.addTrailingSlash(Path.normalize(managedHlInstallDir));
 		final paths = manifest.trim().split("\n");
-		return Lambda.foreach(paths, path -> FileSystem.exists(path.trim()))
-			&& commandSucceed("git", ["--no-optional-locks", "-C", hlSrc, "diff", "--quiet", hlRevision, "--", "other/haxelib"]);
+		return Lambda.foreach(paths, path -> {
+			final installedFile = Path.normalize(path.trim());
+			return installedFile.startsWith(prefix) && FileSystem.exists(installedFile);
+		}) && commandSucceed("git", ["--no-optional-locks", "-C", hlSrc, "diff", "--quiet", hlRevision, "--", "other/haxelib"]);
 	}
 
 	static function provisionHashLink() {

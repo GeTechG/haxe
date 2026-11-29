@@ -101,7 +101,8 @@ def check_provisioning(work, haxe, git, cmake):
         encoding="utf-8",
     )
     home = work / "home"
-    home.mkdir()
+    # RunCi creates this shared directory before invoking the HL target.
+    (home / "haxe-ci/downloads").mkdir(parents=True)
     log = work / "provision.log"
     env = os.environ.copy()
     env.update(
@@ -128,8 +129,9 @@ def check_provisioning(work, haxe, git, cmake):
 
     with ThreadPoolExecutor(max_workers=2) as callers:
         attempts = [callers.submit(provision) for _ in range(2)]
-        for attempt in attempts:
-            attempt.result()
+        failures = [attempt.exception() for attempt in attempts]
+    if any(failures):
+        raise RuntimeError("\n".join(str(failure) for failure in failures if failure))
     events = log.read_text(encoding="utf-8").splitlines()
     if sorted(events) != ["build", "fetch", "provision", "provision"]:
         raise AssertionError(f"Expected two callers and one cold install, got {events}")
@@ -152,12 +154,24 @@ def check_provisioning(work, haxe, git, cmake):
         ) + "\n",
         encoding="utf-8",
     )
-    log.write_text("", encoding="utf-8")
     env["EXPECTED_CALLERS"] = "1"
-    provision()
-    events = log.read_text(encoding="utf-8").splitlines()
-    if not helper.is_file() or events != ["provision", "fetch", "build"]:
-        raise AssertionError(f"Expected the runner to restore Run.hx, got {events}")
+
+    def verify_repair(missing_file):
+        log.write_text("", encoding="utf-8")
+        provision()
+        events = log.read_text(encoding="utf-8").splitlines()
+        if not missing_file.is_file() or events != ["provision", "fetch", "build"]:
+            raise AssertionError(f"Expected the runner to restore {missing_file.name}, got {events}")
+
+    verify_repair(helper)
+
+    # A copied manifest still points at the intact original installation.
+    copied_home = work / "copied home"
+    shutil.copytree(home, copied_home, symlinks=True)
+    copied_header = copied_home / "haxe-ci" / cache_name / "include/hl.h"
+    copied_header.unlink()
+    env["HOME"] = str(copied_home)
+    verify_repair(copied_header)
 
 
 def main():
