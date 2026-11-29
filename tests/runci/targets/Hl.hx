@@ -20,13 +20,14 @@ class Hl {
 
 	static final hlBuild = Path.join([getDownloadPath(), '$hlCacheName-build']);
 	static final hlInstallManifest = Path.join([hlBuild, "install_manifest.txt"]);
+	static final managedHlInstallDir = Path.join([getInstallPath(), hlCacheName]);
+	static final managedHlBinary = Path.join([managedHlInstallDir, systemName == "Windows" ? "hl.exe" : "bin/hl"]);
 
-	static final hasPreinstalledHl = commandSucceed("hl", ["--version"]);
-	static final hlBinary = if (!hasPreinstalledHl) {
-			Path.join([getInstallPath(), hlCacheName, systemName == 'Windows' ? '' : 'bin', "hl" + ((systemName == "Windows") ? ".exe" : "")]);
-		} else {
-			commandResult(if (systemName == "Windows") "where" else "which", ["hl"]).stdout.trim();
-		};
+	static final preinstalledHl = if (commandSucceed("hl", ["--version"])) {
+		final binary = commandResult(systemName == "Windows" ? "where" : "which", ["hl"]).stdout.split("\n")[0].trim();
+		FileSystem.exists(binary) ? binary : null;
+	} else null;
+	static final hlBinary = preinstalledHl ?? managedHlBinary;
 
 	static final hlInstallBinDir = hlBinary.directory();
 	static final hlInstallDir = if (systemName == "Windows") hlInstallBinDir else hlInstallBinDir.directory();
@@ -44,7 +45,7 @@ class Hl {
 			Sys.putEnv("HASHLINK_BIN", hlInstallBinDir);
 		}
 
-		if (hasPreinstalledHl && FileSystem.exists(hlBinary)) {
+		if (preinstalledHl != null) {
 			infoMsg('hl has already been installed at $hlBinary.');
 			return;
 		}
@@ -52,7 +53,7 @@ class Hl {
 		if (hasCompleteHashLinkInstall()) {
 			infoMsg('Reusing HashLink installation at $hlInstallDir.');
 		} else {
-			installHashLink();
+			provisionHashLink();
 		}
 
 		addToPATH(hlInstallBinDir);
@@ -63,13 +64,44 @@ class Hl {
 	}
 
 	static function hasCompleteHashLinkInstall():Bool {
-		if (withJitTests && !FileSystem.exists(hlBinary))
+		if (withJitTests && !FileSystem.exists(managedHlBinary))
 			return false;
-		if (!FileSystem.exists(hlInstallManifest) || !FileSystem.exists(Path.join([hlHaxelib, "haxelib.json"])))
+		if (!FileSystem.exists(hlSrc))
 			return false;
 		// CMake writes the list of installed files after a successful install.
-		final paths = File.getContent(hlInstallManifest).trim().split("\n");
-		return Lambda.foreach(paths, path -> FileSystem.exists(path.trim()));
+		final manifest = try File.getContent(hlInstallManifest) catch (_:Dynamic) return false;
+		final paths = manifest.trim().split("\n");
+		return Lambda.foreach(paths, path -> FileSystem.exists(path.trim()))
+			&& commandSucceed("git", ["--no-optional-locks", "-C", hlSrc, "diff", "--quiet", hlRevision, "--", "other/haxelib"]);
+	}
+
+	static function provisionHashLink() {
+		FileSystem.createDirectory(getDownloadPath());
+		final lock = Path.join([getDownloadPath(), '$hlCacheName.lock']);
+		final script = Path.join([getDownloadPath(), 'hashlink-provision-${Std.random(0x3fffffff)}.cmake']);
+		// CMake holds the lock until the provisioning process exits.
+		File.saveContent(script, "
+file(LOCK \"${CACHE_LOCK}\" GUARD PROCESS TIMEOUT 300)
+execute_process(COMMAND haxe --run runci.targets.Hl ${JIT_ARG}
+    WORKING_DIRECTORY \"${TEST_DIR}\" RESULT_VARIABLE result)
+if(NOT result EQUAL 0)
+    message(FATAL_ERROR \"HashLink provisioning failed: ${result}\")
+endif()
+");
+		try {
+			runCommand("cmake", ['-DCACHE_LOCK=$lock', '-DTEST_DIR=$cwd', '-DJIT_ARG=${withJitTests ? "" : "--skip-hl-jit"}', "-P", script]);
+		} catch (e) {
+			FileSystem.deleteFile(script);
+			throw e;
+		}
+		FileSystem.deleteFile(script);
+	}
+
+	// Entry point for the process launched under the provisioning lock.
+	static function main() {
+		withJitTests = !Sys.args().contains("--skip-hl-jit");
+		if (!hasCompleteHashLinkInstall())
+			installHashLink();
 	}
 
 	static function installHashLink() {
@@ -106,7 +138,7 @@ class Hl {
 			"-DWITH_UI=OFF",
 			"-DWITH_UV=OFF",
 			"-DWITH_VIDEO=OFF",
-			"-DCMAKE_INSTALL_PREFIX=" + hlInstallDir,
+			"-DCMAKE_INSTALL_PREFIX=" + managedHlInstallDir,
 			"-B" + hlBuild,
 			"-H" + hlSrc
 		]));
