@@ -81,9 +81,10 @@ class Hl {
 		final script = Path.join([getDownloadPath(), 'hashlink-provision-${Std.random(0x3fffffff)}.cmake']);
 		// CMake holds the lock until the provisioning process exits.
 		File.saveContent(script, "
-file(LOCK \"${CACHE_LOCK}\" GUARD PROCESS TIMEOUT 300)
+# Let a waiting runner outlast one provisioning attempt.
+file(LOCK \"${CACHE_LOCK}\" GUARD PROCESS TIMEOUT 960)
 execute_process(COMMAND haxe --run runci.targets.Hl ${JIT_ARG}
-    WORKING_DIRECTORY \"${TEST_DIR}\" RESULT_VARIABLE result)
+    WORKING_DIRECTORY \"${TEST_DIR}\" RESULT_VARIABLE result TIMEOUT 900)
 if(NOT result EQUAL 0)
     message(FATAL_ERROR \"HashLink provisioning failed: ${result}\")
 endif()
