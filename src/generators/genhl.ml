@@ -4450,13 +4450,17 @@ let generate com =
 		Hl2c.write_c com com.file code gnames ctx.num_domains;
 		let t = Timer.start_timer com.timer_ctx ["nativecompile";"hl"] in
 		if not (Gctx.defined com Define.NoCompilation) then begin
-			let compiler_dir = if Sys.unix then (try Extc.executable_path() with Failure _ -> "") else "" in
-			let command = if compiler_dir <> "" && Sys.file_exists (Filename.concat compiler_dir "haxe") then
-				(* Resolve haxelib on the original PATH. Its script must find this compiler first. *)
-				Printf.sprintf "haxelib=$(command -v haxelib) && PATH=%s${PATH:+:$PATH} \"$haxelib\"" (Filename.quote compiler_dir)
-			else
-				"haxelib"
-			in
+			let command = if not Sys.unix then "haxelib" else try
+				let executable = Unix.realpath Sys.executable_name in
+				let dir = Filename.dirname executable in
+				let invoking = Unix.stat executable in
+				let candidate = Unix.stat (Filename.concat dir "haxe") in
+				if invoking.st_dev <> candidate.st_dev || invoking.st_ino <> candidate.st_ino || String.contains dir ':' then
+					"haxelib"
+				else
+					(* Resolve haxelib before changing PATH, including a match in the current directory. *)
+					Printf.sprintf "haxelib=$(command -v haxelib) && case \"$haxelib\" in */*) ;; *) haxelib=./$haxelib ;; esac && PATH=%s\"${PATH+:$PATH}\" \"$haxelib\"" (Filename.quote dir)
+			with Unix.Unix_error _ -> "haxelib" in
 			if com.run_command_args command ["run";"hashlink";"build";escape_command com.file] <> 0 then failwith "Build failed";
 		end;
 		t();

@@ -89,25 +89,54 @@ class Hl {
 		if (systemName == "Windows")
 			return;
 
-		final compiler = FileSystem.absolutePath(commandResult("which", ["haxe"]).stdout.trim());
-		final dir = Path.join([unitDir, "bin", "hlc build helper"]);
-		final bin = Path.join([dir, "bin"]);
-		final project = Path.join([dir, "project"]);
+		final haxe = FileSystem.absolutePath(commandResult("which", ["haxe"]).stdout.trim());
+		final std = FileSystem.fullPath(Path.join([unitDir, "../../std"]));
+		final bin = Path.join([unitDir, "bin"]);
 		FileSystem.createDirectory(bin);
+		final temp = commandResult("mktemp", ["-d", Path.join([bin, "hlc build helper.XXXXXX"])]);
+		if (temp.exitCode != 0)
+			throw temp.stderr;
+		final dir = temp.stdout.trim();
+		final caller = Path.join([dir, "caller"]);
+		final compilerDir = Path.join([dir, "compiler"]);
+		final project = Path.join([dir, "project"]);
+		FileSystem.createDirectory(caller);
+		FileSystem.createDirectory(compilerDir);
 		FileSystem.createDirectory(project);
-		final haxeShim = Path.join([bin, "haxe"]);
-		final haxelibShim = Path.join([bin, "haxelib"]);
+		final compiler = Path.join([compilerDir, "haxe-preview"]);
+		final siblingHaxe = Path.join([compilerDir, "haxe"]);
+		final callerHaxe = Path.join([caller, "haxe"]);
+		final siblingHaxelib = Path.join([compilerDir, "haxelib"]);
+		final projectHaxelib = Path.join([project, "haxelib"]);
 		final helperVersion = Path.join([project, "helper-version.txt"]);
-		if (FileSystem.exists(helperVersion))
-			FileSystem.deleteFile(helperVersion);
-		File.saveContent(haxeShim, "#!/bin/sh\nexit 99\n");
-		File.saveContent(haxelibShim, "#!/bin/sh\n[ \"$1\" = run ] && [ \"$2\" = hashlink ] && [ \"$3\" = build ] && [ -f \"$4\" ] && [ -f hlc.json ] || exit 1\nexec haxe -version > helper-version.txt\n");
-		runCommand("chmod", ["+x", haxeShim, haxelibShim]);
+		final fail = "#!/bin/sh\nexit 99\n";
+		runCommand("cp", [haxe, compiler]);
+		runCommand("ln", ["-s", "haxe-preview", siblingHaxe]);
+		File.saveContent(callerHaxe, fail);
+		File.saveContent(siblingHaxelib, fail);
+		File.saveContent(projectHaxelib, "#!/bin/sh\n"
+			+ "[ \"$1\" = run ] && [ \"$2\" = hashlink ] && [ \"$3\" = build ] && [ -f \"$4\" ] && [ -f hlc.json ] || exit 1\n"
+			+ "[ \"$HAXE_STD_PATH\" = \"$EXPECTED_HAXE_STD_PATH\" ] || exit 1\n"
+			+ "exec haxe -version > helper-version.txt\n");
+		runCommand("chmod", ["+x", compiler, callerHaxe, siblingHaxelib, projectHaxelib]);
 		File.saveContent(Path.join([project, "Main.hx"]), "class Main { static function main() trace(42); }\n");
 
-		runCommand("env", ['PATH=$bin:${Sys.getEnv("PATH")}', compiler, "--cwd", project, "-main", "Main", "-hl", "main.c"]);
-		if (!FileSystem.exists(helperVersion) || File.getContent(helperVersion) != commandResult(compiler, ["-version"]).stdout)
-			throw "The HL/C build helper did not run with the invoking compiler";
+		function checkHelper() {
+			runCommand("env", ['PATH=:$caller:${Sys.getEnv("PATH")}', 'HAXE_STD_PATH=$std', 'EXPECTED_HAXE_STD_PATH=$std', compiler, "--cwd", project, "-main", "Main", "-hl", "main.c"]);
+			if (!FileSystem.exists(helperVersion) || File.getContent(helperVersion) != commandResult(compiler, ["-version"]).stdout)
+				throw "The HL/C build helper did not run with the invoking compiler";
+			for (file in [helperVersion, Path.join([project, "main.c"]), Path.join([project, "hlc.json"])])
+				FileSystem.deleteFile(file);
+		}
+
+		checkHelper();
+		FileSystem.deleteFile(siblingHaxe);
+		FileSystem.deleteFile(callerHaxe);
+		File.saveContent(siblingHaxe, fail);
+		runCommand("chmod", ["+x", siblingHaxe]);
+		runCommand("ln", ["-s", compiler, callerHaxe]);
+		checkHelper();
+		deleteDirectoryRecursively(dir);
 	}
 
 	static function buildAndRunHlc(dir:String, filename:String, ?run) {
