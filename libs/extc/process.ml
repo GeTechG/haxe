@@ -91,10 +91,9 @@ let spawn p ?cwd ?environment cmd args fd0 fd1 fd2 =
 		(* as Sys.command: 255 for a process ended by a signal *)
 		p.exit_code <- Some (if term_signal <> 0 && not Sys.win32 then 255 else Int64.to_int exit_status)
 	in
-	let redirect = List.mapi (fun fd from_parent_fd -> Luv.Process.inherit_fd ~fd ~from_parent_fd ()) [fd0; fd1; fd2] in
 	match
-		Luv.Process.spawn ~loop:p.loop ~on_exit ?working_directory:cwd ?environment ~redirect
-			~windows_verbatim_arguments:verbatim ~windows_hide:(windows_hide ()) prog argv
+		Process_spawn.spawn ~loop:p.loop ~on_exit ?cwd ?environment ~stdio:[|fd0; fd1; fd2|]
+			~verbatim ~hide:(windows_hide ()) prog argv
 	with
 	| Ok h ->
 		p.handle <- Some h;

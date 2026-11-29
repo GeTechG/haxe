@@ -150,5 +150,53 @@ class TestSys extends TestCommandBase {
 		Assert.equals(normalize(newCwd), normalize(Sys.getCwd()));
 		Sys.setCwd(cur);
 	}
+
+	#if eval
+	function testChildProcessCwdDuringGc() {
+		final originalCwd = Sys.getCwd();
+		final childCwd = sys.FileSystem.fullPath("src");
+		final windows = Sys.systemName() == "Windows";
+		final program = windows ? "cmd.exe" : "pwd";
+		final args = windows ? ["/d", "/c", "cd"] : ["-P"];
+		final shellCommand = windows ? "if not exist TestSys.hx exit /b 1" : "test -f TestSys.hx";
+		final stop = new sys.thread.Lock();
+		final collector = new eval.vm.NativeThread(() -> {
+			while (!stop.wait(0.001))
+				eval.vm.Gc.full_major();
+		});
+		function restore() {
+			stop.release();
+			eval.vm.NativeThread.join(collector);
+			Sys.setCwd(originalCwd);
+		}
+
+		try {
+			Sys.setCwd(childCwd);
+			for (_ in 0...128) {
+				final child = new sys.io.Process(program, args);
+				final result = try {
+					{
+						code: child.exitCode(),
+						stdout: child.stdout.readAll().toString(),
+						stderr: child.stderr.readAll().toString()
+					};
+				} catch (e:haxe.Exception) {
+					child.close();
+					throw e;
+				}
+				child.close();
+				Assert.equals(0, result.code, result.stderr);
+				if (result.code != 0)
+					break;
+				Assert.equals(haxe.io.Path.normalize(childCwd), haxe.io.Path.normalize(StringTools.trim(result.stdout)));
+			}
+			Assert.equals(0, Sys.command(shellCommand));
+		} catch (e:haxe.Exception) {
+			restore();
+			throw e;
+		}
+		restore();
+	}
+	#end
 	#end
 }
