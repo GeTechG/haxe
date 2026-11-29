@@ -12,12 +12,17 @@ using StringTools;
 using haxe.io.Path;
 
 class Hl {
-	static final hlSrc = Path.join([getDownloadPath(), "hashlink"]);
+	// Newer HashLink headers renamed hl_type.vobj_proto, which HL/C still emits.
+	static final hlRevision = "b7a46cd1b666eec163d35bf2335fabf7c6b24a3a";
+	static final hlCacheName = 'hashlink-$hlRevision';
+	static final hlSrc = Path.join([getDownloadPath(), hlCacheName]);
+	static final hlHaxelib = Path.join([hlSrc, "other/haxelib"]);
 
-	static final hlBuild = Path.join([getDownloadPath(), "hashlink_build"]);
+	static final hlBuild = Path.join([getDownloadPath(), '$hlCacheName-build']);
 
-	static final hlBinary = if (!commandSucceed("hl", ["--version"])) {
-			Path.join([getInstallPath(), "hashlink", systemName == 'Windows' ? '' : 'bin', "hl" + ((systemName == "Windows") ? ".exe" : "")]);
+	static final hasPreinstalledHl = commandSucceed("hl", ["--version"]);
+	static final hlBinary = if (!hasPreinstalledHl) {
+			Path.join([getInstallPath(), hlCacheName, systemName == 'Windows' ? '' : 'bin', "hl" + ((systemName == "Windows") ? ".exe" : "")]);
 		} else {
 			commandResult(if (systemName == "Windows") "where" else "which", ["hl"]).stdout.trim();
 		};
@@ -38,14 +43,33 @@ class Hl {
 			Sys.putEnv("HASHLINK_BIN", hlInstallBinDir);
 		}
 
-		if (FileSystem.exists(hlBinary)) {
+		if (hasPreinstalledHl && FileSystem.exists(hlBinary)) {
 			infoMsg('hl has already been installed at $hlBinary.');
 			return;
 		}
-		if (!FileSystem.exists(hlSrc))
-			runCommand("git", ["clone", "--depth=1", "https://github.com/HaxeFoundation/hashlink.git", hlSrc]);
-		else
-			infoMsg("Reusing hashlink repository");
+
+		final installStamp = Path.join([hlInstallDir, ".installed"]);
+		final hasInstallStamp = FileSystem.exists(installStamp);
+		if (hasInstallStamp && FileSystem.exists(hlBinary) && FileSystem.exists(Path.join([hlHaxelib, "haxelib.json"]))) {
+			infoMsg('hl has already been installed at $hlBinary.');
+		} else {
+			if (hasInstallStamp)
+				FileSystem.deleteFile(installStamp);
+			installHashLink();
+			File.saveContent(installStamp, "");
+		}
+
+		addToPATH(hlInstallBinDir);
+		if (withJitTests) {
+			runCommand(hlBinary, ["--version"]);
+		}
+		haxelibDev("hashlink", hlHaxelib);
+	}
+
+	static function installHashLink() {
+		runCommand("git", ["init", "--quiet", hlSrc]);
+		runNetworkCommand("git", ["-C", hlSrc, "fetch", "--depth=1", "https://github.com/HaxeFoundation/hashlink.git", hlRevision]);
+		runCommand("git", ["-C", hlSrc, "checkout", "--force", "--detach", hlRevision]);
 
 		switch (systemName) {
 			case "Linux":
@@ -79,13 +103,6 @@ class Hl {
 			"--build", hlBuild
 		]);
 		runCommand("cmake", ["--build", hlBuild, "--target", "install"]);
-
-		addToPATH(hlInstallBinDir);
-		if (withJitTests) {
-			runCommand(hlBinary, ["--version"]);
-		}
-
-		haxelibDev("hashlink", '$hlSrc/other/haxelib/');
 	}
 
 	static function buildHlcThroughServer(compiler:String, env:Array<String>, project:String) {
