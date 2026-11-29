@@ -1,6 +1,7 @@
 package runci.targets;
 
 import sys.FileSystem;
+import sys.io.File;
 import runci.System.*;
 import runci.Config.*;
 
@@ -84,6 +85,31 @@ class Hl {
 		haxelibDev("hashlink", '$hlSrc/other/haxelib/');
 	}
 
+	static function testHlcBuildHelperCompiler() {
+		if (systemName == "Windows")
+			return;
+
+		final compiler = FileSystem.absolutePath(commandResult("which", ["haxe"]).stdout.trim());
+		final dir = Path.join([unitDir, "bin", "hlc build helper"]);
+		final bin = Path.join([dir, "bin"]);
+		final project = Path.join([dir, "project"]);
+		FileSystem.createDirectory(bin);
+		FileSystem.createDirectory(project);
+		final haxeShim = Path.join([bin, "haxe"]);
+		final haxelibShim = Path.join([bin, "haxelib"]);
+		final helperVersion = Path.join([project, "helper-version.txt"]);
+		if (FileSystem.exists(helperVersion))
+			FileSystem.deleteFile(helperVersion);
+		File.saveContent(haxeShim, "#!/bin/sh\nexit 99\n");
+		File.saveContent(haxelibShim, "#!/bin/sh\n[ \"$1\" = run ] && [ \"$2\" = hashlink ] && [ \"$3\" = build ] && [ -f \"$4\" ] && [ -f hlc.json ] || exit 1\nexec haxe -version > helper-version.txt\n");
+		runCommand("chmod", ["+x", haxeShim, haxelibShim]);
+		File.saveContent(Path.join([project, "Main.hx"]), "class Main { static function main() trace(42); }\n");
+
+		runCommand("env", ['PATH=$bin:${Sys.getEnv("PATH")}', compiler, "--cwd", project, "-main", "Main", "-hl", "main.c"]);
+		if (!FileSystem.exists(helperVersion) || File.getContent(helperVersion) != commandResult(compiler, ["-version"]).stdout)
+			throw "The HL/C build helper did not run with the invoking compiler";
+	}
+
 	static function buildAndRunHlc(dir:String, filename:String, ?run) {
 		if (run == null) run = runCommand;
 
@@ -146,6 +172,8 @@ class Hl {
 		withHlcTests = !testArgs.remove("--skip-hlc");
 
 		haxeArgs = haxeArgs.concat(testArgs);
+		if (withHlcTests)
+			testHlcBuildHelperCompiler();
 
 		getHlDependencies();
 

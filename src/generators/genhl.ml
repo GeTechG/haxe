@@ -4449,7 +4449,16 @@ let generate com =
 		end;
 		Hl2c.write_c com com.file code gnames ctx.num_domains;
 		let t = Timer.start_timer com.timer_ctx ["nativecompile";"hl"] in
-		if not (Gctx.defined com Define.NoCompilation) && com.run_command_args "haxelib" ["run";"hashlink";"build";escape_command com.file] <> 0 then failwith "Build failed";
+		if not (Gctx.defined com Define.NoCompilation) then begin
+			let compiler_dir = if Sys.unix then (try Extc.executable_path() with Failure _ -> "") else "" in
+			let command = if compiler_dir <> "" && Sys.file_exists (Filename.concat compiler_dir "haxe") then
+				(* Resolve haxelib on the original PATH. Its script must find this compiler first. *)
+				Printf.sprintf "haxelib=$(command -v haxelib) && PATH=%s${PATH:+:$PATH} \"$haxelib\"" (Filename.quote compiler_dir)
+			else
+				"haxelib"
+			in
+			if com.run_command_args command ["run";"hashlink";"build";escape_command com.file] <> 0 then failwith "Build failed";
+		end;
 		t();
 	end else begin
 		let ch = IO.output_string() in
