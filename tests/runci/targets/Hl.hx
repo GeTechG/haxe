@@ -106,11 +106,11 @@ endif()
 	}
 
 	static function installHashLink() {
-		if (FileSystem.exists(hlInstallManifest))
-			FileSystem.deleteFile(hlInstallManifest);
-		// A failed checkout may have left Git locks in the runner-owned source directory.
-		if (FileSystem.exists(hlSrc) && deleteDirectoryRecursively(hlSrc) != 0)
-			throw 'Could not remove HashLink checkout at $hlSrc';
+		// Repair starts without stale Git locks or CMake cache entries.
+		for (dir in [hlBuild, hlSrc]) {
+			if (FileSystem.exists(dir) && deleteDirectoryRecursively(dir) != 0)
+				throw 'Could not remove HashLink cache at $dir';
+		}
 		runCommand("git", ["init", "--quiet", hlSrc]);
 		runNetworkCommand("git", ["-C", hlSrc, "fetch", "--depth=1", "https://github.com/HaxeFoundation/hashlink.git", hlRevision]);
 		runCommand("git", ["-C", hlSrc, "checkout", "--detach", hlRevision]);

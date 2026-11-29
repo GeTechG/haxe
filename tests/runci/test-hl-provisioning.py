@@ -141,6 +141,17 @@ def check_provisioning(work, haxe, git, cmake):
     helper.unlink()
     if not manifest.is_file() or not helper.with_name("haxelib.json").is_file():
         raise AssertionError("The repair fixture should retain the manifest and helper metadata")
+    # Simulate a CMake build cache copied from a different location.
+    cmake_cache = manifest.with_name("CMakeCache.txt")
+    cache_lines = cmake_cache.read_text(encoding="utf-8").splitlines()
+    cmake_cache.write_text(
+        "\n".join(
+            f"CMAKE_CACHEFILE_DIR:INTERNAL={work / 'old build'}"
+            if line.startswith("CMAKE_CACHEFILE_DIR:INTERNAL=") else line
+            for line in cache_lines
+        ) + "\n",
+        encoding="utf-8",
+    )
     log.write_text("", encoding="utf-8")
     env["EXPECTED_CALLERS"] = "1"
     provision()
