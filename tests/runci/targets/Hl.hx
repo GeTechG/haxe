@@ -19,6 +19,7 @@ class Hl {
 	static final hlHaxelib = Path.join([hlSrc, "other/haxelib"]);
 
 	static final hlBuild = Path.join([getDownloadPath(), '$hlCacheName-build']);
+	static final hlInstallManifest = Path.join([hlBuild, "install_manifest.txt"]);
 
 	static final hasPreinstalledHl = commandSucceed("hl", ["--version"]);
 	static final hlBinary = if (!hasPreinstalledHl) {
@@ -48,15 +49,10 @@ class Hl {
 			return;
 		}
 
-		final installStamp = Path.join([hlInstallDir, ".installed"]);
-		final hasInstallStamp = FileSystem.exists(installStamp);
-		if (hasInstallStamp && FileSystem.exists(hlBinary) && FileSystem.exists(Path.join([hlHaxelib, "haxelib.json"]))) {
-			infoMsg('hl has already been installed at $hlBinary.');
+		if (hasCompleteHashLinkInstall()) {
+			infoMsg('Reusing HashLink installation at $hlInstallDir.');
 		} else {
-			if (hasInstallStamp)
-				FileSystem.deleteFile(installStamp);
 			installHashLink();
-			File.saveContent(installStamp, "");
 		}
 
 		addToPATH(hlInstallBinDir);
@@ -66,10 +62,25 @@ class Hl {
 		haxelibDev("hashlink", hlHaxelib);
 	}
 
+	static function hasCompleteHashLinkInstall():Bool {
+		if (withJitTests && !FileSystem.exists(hlBinary))
+			return false;
+		if (!FileSystem.exists(hlInstallManifest) || !FileSystem.exists(Path.join([hlHaxelib, "haxelib.json"])))
+			return false;
+		// CMake writes the list of installed files after a successful install.
+		final paths = File.getContent(hlInstallManifest).trim().split("\n");
+		return Lambda.foreach(paths, path -> FileSystem.exists(path.trim()));
+	}
+
 	static function installHashLink() {
+		if (FileSystem.exists(hlInstallManifest))
+			FileSystem.deleteFile(hlInstallManifest);
+		// A failed checkout may have left Git locks in the runner-owned source directory.
+		if (FileSystem.exists(hlSrc) && deleteDirectoryRecursively(hlSrc) != 0)
+			throw 'Could not remove HashLink checkout at $hlSrc';
 		runCommand("git", ["init", "--quiet", hlSrc]);
 		runNetworkCommand("git", ["-C", hlSrc, "fetch", "--depth=1", "https://github.com/HaxeFoundation/hashlink.git", hlRevision]);
-		runCommand("git", ["-C", hlSrc, "checkout", "--force", "--detach", hlRevision]);
+		runCommand("git", ["-C", hlSrc, "checkout", "--detach", hlRevision]);
 
 		switch (systemName) {
 			case "Linux":
