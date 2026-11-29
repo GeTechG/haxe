@@ -1,6 +1,10 @@
 package runci.targets;
 
 import sys.FileSystem;
+import sys.io.File;
+import sys.io.Process;
+import sys.net.Host;
+import sys.net.Socket;
 import runci.System.*;
 import runci.Config.*;
 
@@ -84,6 +88,96 @@ class Hl {
 		haxelibDev("hashlink", '$hlSrc/other/haxelib/');
 	}
 
+	static function buildHlcThroughServer(compiler:String, env:Array<String>, project:String) {
+		final listener = new Socket();
+		listener.bind(new Host("127.0.0.1"), 0);
+		listener.listen(1);
+		final server = new Process("env", env.concat([compiler, "--server-connect", '127.0.0.1:${listener.host().port}']));
+		var connection:Null<Socket> = null;
+		try {
+			if (Socket.select([listener], [], [], 5).read.length == 0)
+				throw "Timed out waiting for the HL/C compilation server";
+			connection = listener.accept();
+			connection.setTimeout(5);
+			final request = haxe.io.Bytes.ofString('--cwd $project\n-main Main\n-hl main.c\n');
+			connection.output.writeInt32(request.length);
+			connection.output.write(request);
+			connection.output.flush();
+			final response = connection.input.readString(connection.input.readInt32());
+			if (response.contains("\x02"))
+				throw response;
+		} catch (error) {
+			if (connection != null)
+				connection.close();
+			listener.close();
+			server.kill();
+			server.close();
+			throw error;
+		}
+		connection.close();
+		listener.close();
+		server.close();
+	}
+
+	static function testHlcBuildHelperCompiler() {
+		if (systemName == "Windows")
+			return;
+
+		final haxe = FileSystem.absolutePath(commandResult("which", ["haxe"]).stdout.trim());
+		final std = FileSystem.fullPath(Path.join([unitDir, "../../std"]));
+		final bin = Path.join([unitDir, "bin"]);
+		FileSystem.createDirectory(bin);
+		final temp = commandResult("mktemp", ["-d", Path.join([bin, "hlc build helper.XXXXXX"])]);
+		if (temp.exitCode != 0)
+			throw temp.stderr;
+		final dir = temp.stdout.trim();
+		final caller = Path.join([dir, "caller"]);
+		final compilerDir = Path.join([dir, "compiler %HLC_TEST_PATH%"]);
+		final project = Path.join([dir, "project"]);
+		FileSystem.createDirectory(caller);
+		FileSystem.createDirectory(compilerDir);
+		FileSystem.createDirectory(project);
+		final compiler = Path.join([compilerDir, "haxe-preview"]);
+		final siblingHaxe = Path.join([compilerDir, "haxe"]);
+		final callerHaxe = Path.join([caller, "haxe"]);
+		final siblingHaxelib = Path.join([compilerDir, "haxelib"]);
+		final projectHaxelib = Path.join([project, "haxelib"]);
+		final helperVersion = Path.join([project, "helper-version.txt"]);
+		final fail = "#!/bin/sh\nexit 99\n";
+		runCommand("cp", [haxe, compiler]);
+		runCommand("ln", ["-s", "haxe-preview", siblingHaxe]);
+		File.saveContent(callerHaxe, fail);
+		File.saveContent(siblingHaxelib, fail);
+		File.saveContent(projectHaxelib, "#!/bin/sh\n"
+			+ "[ \"$1\" = run ] && [ \"$2\" = hashlink ] && [ \"$3\" = build ] && [ -f \"$4\" ] && [ -f hlc.json ] || exit 1\n"
+			+ "[ \"$HAXE_STD_PATH\" = \"$EXPECTED_HAXE_STD_PATH\" ] || exit 1\n"
+			+ "exec haxe -version > helper-version.txt\n");
+		runCommand("chmod", ["+x", compiler, callerHaxe, siblingHaxelib, projectHaxelib]);
+		File.saveContent(Path.join([project, "Main.hx"]), "class Main { static function main() trace(42); }\n");
+
+		final env = ['PATH=:$caller:${Sys.getEnv("PATH")}', 'HAXE_STD_PATH=$std', 'EXPECTED_HAXE_STD_PATH=$std', "HLC_TEST_PATH=expanded"];
+		function checkHelper(throughServer = false) {
+			if (throughServer)
+				buildHlcThroughServer(compiler, env, project);
+			else
+				runCommand("env", env.concat([compiler, "--cwd", project, "-main", "Main", "-hl", "main.c"]));
+			if (!FileSystem.exists(helperVersion) || File.getContent(helperVersion) != commandResult(compiler, ["-version"]).stdout)
+				throw "The HL/C build helper did not run with the invoking compiler";
+			for (file in [helperVersion, Path.join([project, "main.c"]), Path.join([project, "hlc.json"])])
+				FileSystem.deleteFile(file);
+		}
+
+		checkHelper();
+		checkHelper(true);
+		FileSystem.deleteFile(siblingHaxe);
+		FileSystem.deleteFile(callerHaxe);
+		File.saveContent(siblingHaxe, fail);
+		runCommand("chmod", ["+x", siblingHaxe]);
+		runCommand("ln", ["-s", compiler, callerHaxe]);
+		checkHelper();
+		deleteDirectoryRecursively(dir);
+	}
+
 	static function buildAndRunHlc(dir:String, filename:String, ?run) {
 		if (run == null) run = runCommand;
 
@@ -146,6 +240,8 @@ class Hl {
 		withHlcTests = !testArgs.remove("--skip-hlc");
 
 		haxeArgs = haxeArgs.concat(testArgs);
+		if (withHlcTests)
+			testHlcBuildHelperCompiler();
 
 		getHlDependencies();
 
