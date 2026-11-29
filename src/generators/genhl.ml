@@ -4457,9 +4457,12 @@ let generate com =
 				let candidate = Unix.stat (Filename.concat dir "haxe") in
 				if invoking.st_dev <> candidate.st_dev || invoking.st_ino <> candidate.st_ino || String.contains dir ':' then
 					"haxelib"
-				else
+			else begin
+				(* The server expands %NAME% in command text before the shell sees it. *)
+				let dir = String.concat "'%'" (List.map Filename.quote (String.split_on_char '%' dir)) in
 					(* Resolve haxelib before changing PATH, including a match in the current directory. *)
-					Printf.sprintf "haxelib=$(command -v haxelib) && case \"$haxelib\" in */*) ;; *) haxelib=./$haxelib ;; esac && PATH=%s\"${PATH+:$PATH}\" \"$haxelib\"" (Filename.quote dir)
+				Printf.sprintf "haxelib=$(command -v haxelib) && case \"$haxelib\" in */*) ;; *) haxelib=./$haxelib ;; esac && PATH=%s\"${PATH+:$PATH}\" \"$haxelib\"" dir
+			end
 			with Unix.Unix_error _ -> "haxelib" in
 			if com.run_command_args command ["run";"hashlink";"build";escape_command com.file] <> 0 then failwith "Build failed";
 		end;

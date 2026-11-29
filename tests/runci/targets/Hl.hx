@@ -2,6 +2,9 @@ package runci.targets;
 
 import sys.FileSystem;
 import sys.io.File;
+import sys.io.Process;
+import sys.net.Host;
+import sys.net.Socket;
 import runci.System.*;
 import runci.Config.*;
 
@@ -85,6 +88,37 @@ class Hl {
 		haxelibDev("hashlink", '$hlSrc/other/haxelib/');
 	}
 
+	static function buildHlcThroughServer(compiler:String, env:Array<String>, project:String) {
+		final listener = new Socket();
+		listener.bind(new Host("127.0.0.1"), 0);
+		listener.listen(1);
+		final server = new Process("env", env.concat([compiler, "--server-connect", '127.0.0.1:${listener.host().port}']));
+		var connection:Null<Socket> = null;
+		try {
+			if (Socket.select([listener], [], [], 5).read.length == 0)
+				throw "Timed out waiting for the HL/C compilation server";
+			connection = listener.accept();
+			connection.setTimeout(5);
+			final request = haxe.io.Bytes.ofString('--cwd $project\n-main Main\n-hl main.c\n');
+			connection.output.writeInt32(request.length);
+			connection.output.write(request);
+			connection.output.flush();
+			final response = connection.input.readString(connection.input.readInt32());
+			if (response.contains("\x02"))
+				throw response;
+		} catch (error) {
+			if (connection != null)
+				connection.close();
+			listener.close();
+			server.kill();
+			server.close();
+			throw error;
+		}
+		connection.close();
+		listener.close();
+		server.close();
+	}
+
 	static function testHlcBuildHelperCompiler() {
 		if (systemName == "Windows")
 			return;
@@ -98,7 +132,7 @@ class Hl {
 			throw temp.stderr;
 		final dir = temp.stdout.trim();
 		final caller = Path.join([dir, "caller"]);
-		final compilerDir = Path.join([dir, "compiler"]);
+		final compilerDir = Path.join([dir, "compiler %HLC_TEST_PATH%"]);
 		final project = Path.join([dir, "project"]);
 		FileSystem.createDirectory(caller);
 		FileSystem.createDirectory(compilerDir);
@@ -121,8 +155,12 @@ class Hl {
 		runCommand("chmod", ["+x", compiler, callerHaxe, siblingHaxelib, projectHaxelib]);
 		File.saveContent(Path.join([project, "Main.hx"]), "class Main { static function main() trace(42); }\n");
 
-		function checkHelper() {
-			runCommand("env", ['PATH=:$caller:${Sys.getEnv("PATH")}', 'HAXE_STD_PATH=$std', 'EXPECTED_HAXE_STD_PATH=$std', compiler, "--cwd", project, "-main", "Main", "-hl", "main.c"]);
+		final env = ['PATH=:$caller:${Sys.getEnv("PATH")}', 'HAXE_STD_PATH=$std', 'EXPECTED_HAXE_STD_PATH=$std', "HLC_TEST_PATH=expanded"];
+		function checkHelper(throughServer = false) {
+			if (throughServer)
+				buildHlcThroughServer(compiler, env, project);
+			else
+				runCommand("env", env.concat([compiler, "--cwd", project, "-main", "Main", "-hl", "main.c"]));
 			if (!FileSystem.exists(helperVersion) || File.getContent(helperVersion) != commandResult(compiler, ["-version"]).stdout)
 				throw "The HL/C build helper did not run with the invoking compiler";
 			for (file in [helperVersion, Path.join([project, "main.c"]), Path.join([project, "hlc.json"])])
@@ -130,6 +168,7 @@ class Hl {
 		}
 
 		checkHelper();
+		checkHelper(true);
 		FileSystem.deleteFile(siblingHaxe);
 		FileSystem.deleteFile(callerHaxe);
 		File.saveContent(siblingHaxe, fail);
