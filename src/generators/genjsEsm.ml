@@ -18,7 +18,10 @@ type plan = {
 
 let import_name id = Printf.sprintf "$hxGroup%d" id
 
-let specifier group = "./" ^ StringHelper.url_encode_s (Filename.basename group.file)
+(* An exported binding named then would make the namespace a thenable. *)
+let binding_name name = "$hxExport$" ^ name
+
+let specifier group = "./" ^ StringHelper.s_escape (Filename.basename group.file)
 
 let import_class e = match (Texpr.skip e).eexpr with
 	| TTypeExpr (TClassDecl c) when not (has_class_flag c CExtern || has_class_flag c CInterface) -> c

@@ -4,5 +4,5 @@
 -D js-esm
 -D source-map
 -w -WStaticInitOrder
--js bin/main.mjs
+-js "bin/main entry.mjs"
 --cmd node --enable-source-maps verify.mjs

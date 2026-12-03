@@ -1843,7 +1843,7 @@ let alloc_ctx ?esm com es_version =
 				| _ -> false
 			in
 			match Hashtbl.find_opt plan.owners (t_path t) with
-			| Some id when id <> group.id && has_binding -> GenjsEsm.import_name id ^ field name
+			| Some id when id <> group.id && has_binding -> GenjsEsm.import_name id ^ field (GenjsEsm.binding_name name)
 			| _ -> name
 	);
 	ctx
@@ -2198,7 +2198,7 @@ let generate_file ?esm com es_version imports types main =
 			| TEnumDecl e when not (has_enum_flag e EnExtern) -> Some (s_path ctx e.e_path)
 			| _ -> None
 		) types in
-		let names = List.map fst imports @ bindings in
+		let names = List.map (fun name -> name ^ " as " ^ GenjsEsm.binding_name name) (List.map fst imports @ bindings) in
 		if names <> [] then print ctx "export { %s };\n" (String.concat ", " names)
 	) esm;
 
@@ -2225,6 +2225,8 @@ let generate js_gen com =
 		if esm then begin
 			if es_version < 6 || not (Filename.check_suffix com.file ".mjs") then
 				abort "-D js-esm requires -D js-es=6 and an .mjs output file" null_pos;
+			if String.exists (function '%' | '#' | '?' | '\\' | '\000' .. '\031' | '\127' -> true | _ -> false) (Filename.basename com.file) then
+				abort "-D js-esm requires an output filename without URL delimiters or control characters" null_pos;
 			if Gctx.defined com Define.JsClassic || Gctx.defined com Define.JsUnflatten then
 				abort "-D js-esm is incompatible with js-classic and js-unflatten" null_pos;
 			List.iter (fun t ->

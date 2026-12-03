@@ -7,7 +7,7 @@ class Main {
 		Events.record("main");
 		#if js_esm
 		final shared = new Shared();
-		if (Type.resolveClass("Later") != null || Type.resolveClass("Other") != null)
+		if (Type.resolveClass("Later") != null || Type.resolveClass("then") != null)
 			throw "late classes visible before import";
 		Syntax.dynamicImport(Early, () -> {
 			if (Early.value != 42 || Type.resolveClass("Early") != Early)
@@ -17,7 +17,7 @@ class Main {
 				throw "cyclic initializer ran before first access";
 			if (Later.check(shared) != 42 || Events.trace() != "class,sibling,early,main,common,later")
 				throw Events.trace();
-			if (Type.resolveClass("Other") != null)
+			if (Type.resolveClass("then") != null)
 				throw "independent class loaded early";
 			Later.fail();
 		})).then(_ -> {
@@ -26,7 +26,8 @@ class Main {
 			if (!Syntax.code("{0}.message === 'deferred frame' && String({0}.stack).includes('Later.hx:')", error))
 				throw error;
 			return Syntax.dynamicImport(Other, () -> {
-				if (Other.value != 42 || Events.trace() != "class,sibling,early,main,common,later,other")
+				if (Type.resolveClass("then") != Other || Other.value != 42
+					|| Events.trace() != "class,sibling,early,main,common,later,other")
 					throw Events.trace();
 			});
 		}).then(_ -> Syntax.dynamicImport(Later, () -> {
