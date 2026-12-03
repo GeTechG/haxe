@@ -13,3 +13,5 @@ The stock JS generator receives the complete post-DCE typed graph. It emits decl
 ## Risks / Trade-offs
 
 Initialization can make graph partitioning observable. Start with the control and startup probe, exercise shared and cyclic cases, and report the tested coverage of the experimental mode with the timing results. The classic timing control uses a static call. Compare the native dynamic build directly with the dynamically loaded Genes build, and use the classic result as a lower-work reference.
+
+Partitioning walks the reachable graph for each deferred root and may emit a group for each distinct combination of roots. The single-root timing control covers per-build emitter overhead. Projects with many roots may see different costs and chunk counts.

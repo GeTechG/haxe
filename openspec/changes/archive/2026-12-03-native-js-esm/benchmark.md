@@ -4,11 +4,11 @@ The input retains the pinned control's 100 modules, 2,000 live methods, shared c
 
 | Mode | JS generation median | Typing median | Compiler total median |
 | --- | ---: | ---: | ---: |
-| Published Haxe, stock JS | <10 ms | 41 ms | 153 ms |
-| Published Haxe, pinned Genes | 273 ms | 46 ms | 557 ms |
-| HX-30, native ESM | <10 ms | 45 ms | 159 ms |
+| Published Haxe, stock JS | <10 ms | 36 ms | 122 ms |
+| Published Haxe, pinned Genes | 220 ms | 44 ms | 448 ms |
+| HX-30, native ESM | <10 ms | 39 ms | 115 ms |
 
-Nine invocations per mode, with rotated order, on Linux x86_64 with an Intel i7-13700F and Node 24.15.0. These are Haxe `--times` durations with source maps disabled. The compiler suppresses individual timers below 10 ms. Genes generation ranged from 236 to 288 ms. Eight native invocations were below the reporting threshold and one took 11 ms. The control measures emitter cost on the 100-module typed graph.
+Nine invocations per mode, with rotated order, on Linux x86_64 with an Intel i7-13700F and Node 24.15.0. These are Haxe `--times` durations with source maps disabled. The compiler suppresses individual timers below 10 ms. Genes generation ranged from 212 to 230 ms. Native generation stayed below the reporting threshold in all nine invocations. The control measures emitter cost on the 100-module typed graph.
 
 ## Reproduction
 
