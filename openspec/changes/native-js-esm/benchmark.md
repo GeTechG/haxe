@@ -4,11 +4,11 @@ The input retains the pinned control's 100 modules, 2,000 live methods, shared c
 
 | Mode | JS generation median | Typing median | Compiler total median |
 | --- | ---: | ---: | ---: |
-| Published Haxe, stock JS | <10 ms | 36 ms | 129 ms |
-| Published Haxe, pinned Genes | 242 ms | 47 ms | 522 ms |
-| HX-30, native ESM | <10 ms | 40 ms | 123 ms |
+| Published Haxe, stock JS | <10 ms | 41 ms | 153 ms |
+| Published Haxe, pinned Genes | 273 ms | 46 ms | 557 ms |
+| HX-30, native ESM | <10 ms | 45 ms | 159 ms |
 
-Nine invocations per mode, with rotated order, on Linux x86_64 with an Intel i7-13700F and Node 24.15.0. These are Haxe `--times` durations with source maps disabled. The compiler suppresses individual timers below 10 ms. Genes generation ranged from 213 to 357 ms. Native generation stayed below the reporting threshold in all nine invocations. The control measures the emitter on a small typed graph and gives Sprout a reason to measure its platformer separately.
+Nine invocations per mode, with rotated order, on Linux x86_64 with an Intel i7-13700F and Node 24.15.0. These are Haxe `--times` durations with source maps disabled. The compiler suppresses individual timers below 10 ms. Genes generation ranged from 236 to 288 ms. Eight native invocations were below the reporting threshold and one took 11 ms. The control measures emitter cost on the 100-module typed graph.
 
 ## Reproduction
 
@@ -18,4 +18,4 @@ Nine invocations per mode, with rotated order, on Linux x86_64 with an Intel i7-
 
 ## Startup probe
 
-Use `tests/fixtures/genes-startup/` and the defines in `tools/esm/check-generator.sh` from the same Sprout commit. For the native build, use the split probe branch and replace `genes.Genes.dynamicImport(Type -> expression)` with `js.Syntax.dynamicImport(Type, () -> expression)` in a temporary copy. Replace the Genes generator flags with `-D js-esm -D source-map` and use an `.mjs` output. The probe reports `cycle:class,late,sibling,main`, `GENERATOR_PROBE_OK`, `5 class-init,module,field`, and `scope-ok entry,peer` across the three modes. The compiler regression fixture also checks independent late loads, a shared late dependency, a source-mapped stack frame, and DCE. [Pinned startup probe](https://github.com/GeTechG/sprout/tree/85695e092d5faf33f706832df34daad62c5b65e6/tests/fixtures/genes-startup)
+Use `tests/fixtures/genes-startup/` and the defines in `tools/esm/check-generator.sh` from the same Sprout commit. For the native build, use the split probe branch and replace `genes.Genes.dynamicImport(Type -> expression)` with `js.Syntax.dynamicImport(Type, () -> expression)` in a temporary copy. Replace the Genes generator flags with `-D js-esm -D source-map` and use an `.mjs` output. The probe reports `cycle:class,late,sibling,main`, `GENERATOR_PROBE_OK`, `5 class-init,module,field`, and `scope-ok entry,peer` across the three modes. The native probe also reports `GENERATOR_PROBE_OK` after esbuild 0.28.2 bundles it with splitting enabled. The compiler regression fixture checks independent late loads, a shared late dependency, a source-mapped stack frame, and DCE. [Pinned startup probe](https://github.com/GeTechG/sprout/tree/85695e092d5faf33f706832df34daad62c5b65e6/tests/fixtures/genes-startup)
