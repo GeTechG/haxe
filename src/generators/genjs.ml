@@ -26,6 +26,7 @@ open JsSourcemap
 
 type ctx = {
 	com : Gctx.t;
+	esm : (GenjsEsm.plan * GenjsEsm.group) option;
 	buf : Buffer.t;
 	mutable chan : out_channel option;
 	packages : (string list,unit) Hashtbl.t;
@@ -118,23 +119,28 @@ let ident s = if Hashtbl.mem kwds s then "$" ^ s else s
 let check_var_declaration v = if Hashtbl.mem kwds2 v.v_name then v.v_name <- "$" ^ v.v_name
 
 let anon_field s = if Hashtbl.mem kwds s || not (valid_js_ident s) then "'" ^ s ^ "'" else s
-let static_field ctx c f =
+let static_field_name ctx c f =
 	let s = f.cf_name in
 	match s with
 	| "length" | "name" when not (has_class_flag c CExtern) || Meta.has Meta.HxGen c.cl_meta ->
 		(match f.cf_kind with
-		| Method _ when ctx.es_version >= 6 ->
-			"." ^ s
-		| _ ->
-			".$" ^ s)
-	| s ->
-		field s
+		| Method _ when ctx.es_version >= 6 -> s
+		| _ -> "$" ^ s)
+	| s -> s
+
+let static_field ctx c f = field (static_field_name ctx c f)
 
 let module_field m f =
 	try
 		fst (Native.get_native_name f.cf_meta)
 	with Not_found ->
 		Path.flat_path m.m_path ^ "_" ^ f.cf_name
+
+let module_field_access ctx m f =
+	let name = module_field m f in
+	match ctx.esm with
+	| None -> name
+	| Some _ -> "$hxModuleFields" ^ field name
 
 let module_field_expose_path mpath f =
 	try
@@ -553,7 +559,7 @@ and gen_expr ctx e =
 	| TField (x, (FInstance(_,_,f) | FStatic(_,f) | FAnon(f))) when Meta.has Meta.SelfCall f.cf_meta ->
 		gen_value ctx x;
 	| TField (_,FStatic ({ cl_kind = KModuleFields m },f)) ->
-		spr ctx (module_field m f)
+		spr ctx (module_field_access ctx m f)
 	| TField (x,f) ->
 		let rec skip e = match e.eexpr with
 			| TCast(e1,None) | TMeta(_,e1) -> skip e1
@@ -926,6 +932,30 @@ and gen_value ctx e =
 
 and gen_syntax ctx meth args pos =
 	match meth, args with
+	| "dynamicImport", [target;callback] ->
+		let plan,group = match ctx.esm with
+			| Some esm -> esm
+			| None -> abort "js.Syntax.dynamicImport requires -D js-esm" pos
+		in
+		let c = GenjsEsm.import_class target in
+		let id = match Hashtbl.find_opt plan.owners c.cl_path with
+			| Some id -> id
+			| None -> abort "js.Syntax.dynamicImport target has no generated code" target.epos
+		in
+		if id = group.id then begin
+			spr ctx "Promise.resolve().then(";
+			gen_value ctx callback;
+			spr ctx ")"
+		end else begin
+			print ctx "import(\"%s\").then(" (GenjsEsm.specifier plan.groups.(id));
+			(match (Texpr.skip callback).eexpr with
+			| TFunction _ ->
+				print ctx "%s => (" (GenjsEsm.import_name id);
+				gen_value ctx callback;
+				spr ctx ")()"
+			| _ -> gen_value ctx callback);
+			spr ctx ")"
+		end
 	| "construct", cl :: params ->
 		spr ctx "new ";
 		begin
@@ -1146,20 +1176,26 @@ let path_to_brackets path =
 
 let gen_module_fields ctx m c fl =
 	List.iter (fun f ->
-		let name = module_field m f in
+		let name = module_field_access ctx m f in
+		let var = if ctx.esm = None then "var " else "" in
 		match f.cf_expr with
 		| None when not (is_physical_field f) ->
 			()
 		| None ->
-			print ctx "var %s = null" name;
+			print ctx "%s%s = null" var name;
 			newline ctx
 		| Some e ->
 			match e.eexpr with
 			| TFunction fn ->
 				ctx.id_counter <- 0;
-				print ctx "function %s" name;
-				gen_function ~keyword:"" ctx fn e.epos;
-				ctx.separator <- false;
+				(match ctx.esm with
+				| None ->
+					print ctx "function %s" name;
+					gen_function ~keyword:"" ctx fn e.epos;
+					ctx.separator <- false
+				| Some _ ->
+					print ctx "%s = " name;
+					gen_function ctx fn e.epos);
 				newline ctx;
 				process_expose f.cf_meta (fun () -> module_field_expose_path m.m_path f) (fun s ->
 					print ctx "$hx_exports%s = %s" (path_to_brackets s) name;
@@ -1637,7 +1673,8 @@ let generate_static ctx (c,f,e) =
 	begin
 	match c.cl_kind with
 	| KModuleFields m ->
-		print ctx "var %s = " (module_field m f);
+		let var = if ctx.esm = None then "var " else "" in
+		print ctx "%s%s = " var (module_field_access ctx m f);
 		process_expose f.cf_meta (fun () -> module_field_expose_path m.m_path f) (fun s -> print ctx "$hx_exports%s = " (path_to_brackets s));
 	| _ ->
 		let cl_path = get_generated_class_path c in
@@ -1646,6 +1683,41 @@ let generate_static ctx (c,f,e) =
 	end;
 	gen_value ctx e;
 	newline ctx
+
+let generate_esm_statics ctx group statics =
+	let deferred,regular = List.partition (fun (c,f,_) ->
+		Hashtbl.mem group.GenjsEsm.deferred_statics (c.cl_path,f.cf_name)
+	) statics in
+	if deferred <> [] then begin
+		spr ctx {|function $hxLazyStatic(owner, key, initialize) {
+	var value, error, failed;
+	function ensure() {
+		if (failed) throw error;
+		if (initialize == null) return;
+		var run = initialize;
+		initialize = null;
+		try { value = run(); }
+		catch (cause) { failed = true; error = cause; throw cause; }
+	}
+	Object.defineProperty(owner, key, {
+		configurable: true,
+		enumerable: true,
+		get() { ensure(); return value; },
+		set(next) { ensure(); value = next; }
+	});
+}
+|};
+		List.iter (fun (c,f,e) ->
+			let owner,key = match c.cl_kind with
+				| KModuleFields m -> "$hxModuleFields",module_field m f
+				| _ -> s_path ctx (get_generated_class_path c),static_field_name ctx c f
+			in
+			print ctx "$hxLazyStatic(%s, \"%s\", () => (" owner (StringHelper.s_escape key);
+			gen_value ctx e;
+			spr ctx "));\n"
+		) deferred
+	end;
+	List.iter (generate_static ctx) regular
 
 let generate_require ctx path meta =
 	let _, args, mp = Meta.get Meta.JsRequire meta in
@@ -1671,6 +1743,11 @@ let need_to_generate_interface ctx cl_iface =
 	|| ctx.has_interface_check (* generate because we need __interfaces__ for run-time type checks *)
 	|| is_directly_used ctx.com cl_iface.cl_meta (* generate because it's just directly accessed in code *)
 
+let generates_class ctx c =
+	not (c.cl_path = ([],"Std") && c.cl_ordered_statics = [])
+	&& not (has_class_flag c CExtern)
+	&& (not (has_class_flag c CInterface) || need_to_generate_interface ctx c)
+
 let generate_type ctx = function
 	| TClassDecl c ->
 		(match TClass.get_cl_init c with
@@ -1680,15 +1757,14 @@ let generate_type ctx = function
 		(* Special case, want to add Math.__name__ only when required, handle here since Math is extern *)
 		let p = s_path ctx c.cl_path in
 		if p = "Math" then generate_class___name__ ctx c.cl_path;
-		(* Another special case for Std because we do not want to generate it if it's empty. *)
+		(* Skip an empty Std even when it is extern. *)
 		if p = "Std" && c.cl_ordered_statics = [] then
 			()
-		else if not (has_class_flag c CExtern) then begin
-			if (not (has_class_flag c CInterface)) || (need_to_generate_interface ctx c) then
-				generate_class ctx c
-		end else if Meta.has Meta.JsRequire c.cl_meta && is_directly_used ctx.com c.cl_meta then
+		else if generates_class ctx c then
+			generate_class ctx c
+		else if has_class_flag c CExtern && Meta.has Meta.JsRequire c.cl_meta && is_directly_used ctx.com c.cl_meta then
 			generate_require ctx (get_generated_class_path c) c.cl_meta
-		else if not ctx.js_flatten && Meta.has Meta.InitPackage c.cl_meta then
+		else if has_class_flag c CExtern && not ctx.js_flatten && Meta.has Meta.InitPackage c.cl_meta then
 			(match c.cl_path with
 			| ([],_) -> ()
 			| _ -> generate_package_create ctx c.cl_path)
@@ -1701,7 +1777,7 @@ let generate_type ctx = function
 let set_current_class ctx c =
 	ctx.current <- c
 
-let alloc_ctx com es_version =
+let alloc_ctx ?esm com es_version =
 	let smap =
 		if com.debug || Gctx.defined com Define.JsSourceMap || Gctx.defined com Define.SourceMap then
 			Some {
@@ -1720,6 +1796,7 @@ let alloc_ctx com es_version =
 	in
 	let ctx = {
 		com = com;
+		esm = esm;
 		buf = Buffer.create 16000;
 		chan = None;
 		packages = Hashtbl.create 0;
@@ -1744,8 +1821,7 @@ let alloc_ctx com es_version =
 		feature_cache = None;
 	} in
 
-	ctx.type_accessor <- (fun t ->
-		match t with
+	let type_name t = match t with
 		| TEnumDecl e when (has_enum_flag e EnExtern) && not (Meta.has Meta.JsRequire e.e_meta) ->
 			dot_path e.e_path
 		| TClassDecl c ->
@@ -1754,8 +1830,21 @@ let alloc_ctx com es_version =
 				dot_path p
 			else
 				s_path ctx p
-		| _ ->
-			s_path ctx (t_path t)
+		| _ -> s_path ctx (t_path t)
+	in
+	ctx.type_accessor <- (match esm with
+		| None -> type_name
+		| Some (plan,group) -> fun t ->
+			let name = type_name t in
+			let has_binding = match t with
+				| TClassDecl c when has_class_flag c CExtern -> Meta.has Meta.JsImport c.cl_meta || Meta.has Meta.JsRequire c.cl_meta
+				| TEnumDecl e when has_enum_flag e EnExtern -> Meta.has Meta.JsRequire e.e_meta
+				| TClassDecl _ | TEnumDecl _ -> true
+				| _ -> false
+			in
+			match Hashtbl.find_opt plan.owners (t_path t) with
+			| Some id when id <> group.id && has_binding -> GenjsEsm.import_name id ^ field name
+			| _ -> name
 	);
 	ctx
 
@@ -1766,22 +1855,9 @@ let gen_single_expr ctx e expr =
 	ctx.id_counter <- 0;
 	str
 
-let generate js_gen com =
-	(match js_gen with
-	| Some g -> g()
-	| None ->
-
-	let es_version = Gctx.get_es_version com.defines in
-
-	if es_version >= 6 then
-		ES6Ctors.rewrite_ctors com;
-
-	let ctx = alloc_ctx com es_version in
-	Gctx.map_source_header com.defines (fun s -> print ctx "// %s\n" s);
-
-	let import_statements = ref [] in
-	List.iter (fun mt -> match mt with
-		| TClassDecl c when (has_class_flag c CExtern) && Meta.has Meta.JsImport c.cl_meta && is_directly_used ctx.com c.cl_meta ->
+let prepare_imports com =
+	List.filter_map (fun mt -> match mt with
+		| TClassDecl c when (has_class_flag c CExtern) && Meta.has Meta.JsImport c.cl_meta && is_directly_used com c.cl_meta ->
 			let _, args, mp = Meta.get Meta.JsImport c.cl_meta in
 			let id = snd c.cl_path in
 			let flat_path = Path.flat_path (get_generated_class_path c) in
@@ -1813,35 +1889,44 @@ let generate js_gen com =
 						end
 					| _ -> err()
 			in
-			(match args with
+			let line = match args with
 				(* @:js.import(@star "module") - namespace import *)
 				| [EMeta ((Meta.Custom "star",[],_),ename),_] ->
 					let module_name = get_module_name ename in
-					import_statements := (Printf.sprintf "import * as %s from \"%s\";" alias module_name) :: !import_statements
+					Printf.sprintf "import * as %s from \"%s\";" alias module_name
 				(* @:js.import(@default "module") - default import *)
 				| [EMeta ((Meta.Custom "default",[],_),ename),_] ->
 					let module_name = get_module_name ename in
-					import_statements := (Printf.sprintf "import %s from \"%s\";" alias module_name) :: !import_statements
+					Printf.sprintf "import %s from \"%s\";" alias module_name
 				(* @:js.import("module") - named import using class name *)
 				| [ename] ->
 					let module_name = get_module_name ename in
-					import_statements := (Printf.sprintf "import { %s as %s } from \"%s\";" id alias module_name) :: !import_statements
+					Printf.sprintf "import { %s as %s } from \"%s\";" id alias module_name
 				(* @:js.import("module", "exportName") - named import with alias *)
 				| [ename; (EConst(String(export_name,_)),_)] ->
 					let module_name = get_module_name ename in
-					import_statements := (Printf.sprintf "import { %s as %s } from \"%s\";" export_name alias module_name) :: !import_statements
-				| exprs ->
+					Printf.sprintf "import { %s as %s } from \"%s\";" export_name alias module_name
+				| _ ->
 					err ()
-			)
-		| _ -> ()
-	) com.types;
-	(match !import_statements with
-		| [] -> ()
-		| lines ->
-			List.iter (fun line ->
-				print ctx "%s\n" line
-			) (List.rev lines)
-	);
+			in
+			Some (c.cl_path,(alias,line))
+		| _ -> None
+	) com.types
+
+let generate_file ?esm com es_version imports types main =
+	let ctx = alloc_ctx ?esm com es_version in
+	let entry = match esm with None -> true | Some (_,group) -> group.id = 0 in
+	Gctx.map_source_header com.defines (fun s -> print ctx "// %s\n" s);
+	List.iter (fun (_,line) -> print ctx "%s\n" line) imports;
+	Option.may (fun ((plan : GenjsEsm.plan),(group : GenjsEsm.group)) ->
+		GenjsEsm.Roots.iter (fun id ->
+			print ctx "import * as %s from \"%s\";\n" (GenjsEsm.import_name id) (GenjsEsm.specifier plan.groups.(id))
+		) group.imports;
+		if entry then
+			spr ctx "export const $hxClasses = {}, $hxEnums = {}, $hxModuleFields = {};\n"
+		else
+			print ctx "const { $hxClasses, $hxEnums, $hxModuleFields } = %s;\n" (GenjsEsm.import_name 0)
+	) esm;
 
 	if has_feature ctx "Class" || has_feature ctx "Type.getClassName" then add_feature ctx "js.Boot.isClass";
 	if has_feature ctx "Enum" || has_feature ctx "Type.getEnumName" then add_feature ctx "js.Boot.isEnum";
@@ -1869,7 +1954,7 @@ let generate js_gen com =
 					process_expose f.cf_meta (fun () -> get_expose_path f) add
 				) c.cl_ordered_statics
 			| _ -> ()
-		) com.types;
+		) types;
 		!r
 	end in
 	let anyExposed = exposed <> [] in
@@ -1898,7 +1983,7 @@ let generate js_gen com =
 		) exposed
 	end;
 
-	let include_files = List.rev com.include_files in
+	let include_files = if entry then List.rev com.include_files else [] in
 
 	List.iter (fun file ->
 		match file with
@@ -1939,13 +2024,14 @@ let generate js_gen com =
 		(* Add node globals to pseudo-keywords, so they are not shadowed by local vars *)
 		List.iter (fun s -> Hashtbl.replace kwds2 s ()) [ "global"; "process"; "__filename"; "__dirname"; "module" ];
 
-	if (anyExposed && ((Gctx.defined com Define.ShallowExpose) || not ctx.js_modern)) then (
+	if (anyExposed && ((Gctx.defined com Define.ShallowExpose) || not ctx.js_modern || esm <> None)) then (
+		let var_exports = if esm = None then var_exports else fst var_exports,"globalThis" in
 		print ctx "var %s = %s" (fst var_exports) (snd var_exports);
 		ctx.separator <- true;
 		newline ctx
 	);
 
-	if ctx.js_modern then begin
+	if ctx.js_modern && esm = None then begin
 		(* Wrap output in a closure *)
 		print ctx "(function (%s) { \"use strict\"" (String.concat ", " (List.map fst closureArgs));
 		newline ctx;
@@ -1970,20 +2056,22 @@ let generate js_gen com =
 		| _ -> ()
 	) include_files;
 
-	if (not ctx.js_modern) then
+	if esm <> None then
+		print ctx "var $global = %s;\n" (if defined_global then defined_global_value else "globalThis")
+	else if not ctx.js_modern then
 		print ctx "var %s = %s;\n" (fst var_global) (snd var_global);
 
 	let enums_as_objects = not (Gctx.defined com Define.JsEnumsAsArrays) in
 
 	(* TODO: fix $estr *)
 	let vars = [] in
-	let vars = (if ctx.has_resolveClass || (not enums_as_objects && has_feature ctx "Type.resolveEnum") then ("$hxClasses = " ^ (if ctx.js_modern then "{}" else "$hxClasses || {}")) :: vars else vars) in
+	let vars = (if esm = None && (ctx.has_resolveClass || (not enums_as_objects && has_feature ctx "Type.resolveEnum")) then ("$hxClasses = " ^ (if ctx.js_modern then "{}" else "$hxClasses || {}")) :: vars else vars) in
 	let vars = if has_feature ctx "has_enum"
 		then ("$estr = function() { return " ^ (ctx.type_accessor (TClassDecl { null_class with cl_path = ["js"],"Boot" })) ^ ".__string_rec(this,''); }") :: vars
 		else vars in
-	let vars = if (enums_as_objects && (has_feature ctx "has_enum" || has_feature ctx "Type.resolveEnum")) then "$hxEnums = $hxEnums || {}" :: vars else vars in
+	let vars = if esm = None && enums_as_objects && (has_feature ctx "has_enum" || has_feature ctx "Type.resolveEnum") then "$hxEnums = $hxEnums || {}" :: vars else vars in
 	let vars,has_dollar_underscore =
-		if List.exists (function TEnumDecl e when not (has_enum_flag e EnExtern) -> true | _ -> false) com.types then
+		if List.exists (function TEnumDecl e when not (has_enum_flag e EnExtern) -> true | _ -> false) types then
 			"$_" :: vars,ref true
 		else
 			vars,ref false
@@ -1995,7 +2083,7 @@ let generate js_gen com =
 		ctx.separator <- true;
 		newline ctx
 	);
-	if ctx.es_version < 6 && List.exists (function TClassDecl ({ cl_super = Some _ } as c) -> not (has_class_flag c CExtern) | _ -> false) com.types then begin
+	if ctx.es_version < 6 && List.exists (function TClassDecl ({ cl_super = Some _ } as c) -> not (has_class_flag c CExtern) | _ -> false) types then begin
 		let extend_code =
 			"function $extend(from, fields) {\n" ^
 			"	var proto = Object.create(from);\n" ^
@@ -2007,9 +2095,9 @@ let generate js_gen com =
 		spr ctx extend_code
 	end;
 	if Parallel.is_enabled () then
-		generate_types_parallel ctx generate_type com.types
+		generate_types_parallel ctx generate_type types
 	else
-		List.iter (generate_type ctx) com.types;
+		List.iter (generate_type ctx) types;
 	let rec chk_features e =
 		if is_dynamic_iterator ctx e then add_feature ctx "use.$iterator";
 		match e.eexpr with
@@ -2024,22 +2112,24 @@ let generate js_gen com =
 	List.iter (fun (_,_,e) -> chk_features e) ctx.statics;
 	if has_feature ctx "use.$iterator" then begin
 		add_feature ctx "use.$bind";
-		let array_iterator = s_path ctx (["haxe"; "iterators"], "ArrayIterator") in
+		let array_iterator = ctx.type_accessor (TClassDecl {null_class with cl_path = ["haxe"; "iterators"],"ArrayIterator"}) in
 		print ctx "function $iterator(o) { if( o instanceof Array ) return function() { return new %s(o); }; return typeof(o.iterator) == 'function' ? $bind(o,o.iterator) : o.iterator; }" array_iterator;
 		newline ctx;
 	end;
 	if has_feature ctx "use.$keyValueIterator" then begin
 		add_feature ctx "use.$bind";
-		print ctx "function $keyValueIterator(o) { if( o instanceof Array ) return function() { return HxOverrides.keyValueIter(o); }; return typeof(o.keyValueIterator) == 'function' ? $bind(o,o.keyValueIterator) : o.keyValueIterator; }";
+		let hx_overrides = ctx.type_accessor (TClassDecl {null_class with cl_path = [],"HxOverrides"}) in
+		print ctx "function $keyValueIterator(o) { if( o instanceof Array ) return function() { return %s.keyValueIter(o); }; return typeof(o.keyValueIterator) == 'function' ? $bind(o,o.keyValueIterator) : o.keyValueIterator; }" hx_overrides;
 		newline ctx;
 	end;
 	if has_feature ctx "use.$getIterator" then begin
-		let array_iterator = s_path ctx (["haxe"; "iterators"], "ArrayIterator") in
+		let array_iterator = ctx.type_accessor (TClassDecl {null_class with cl_path = ["haxe"; "iterators"],"ArrayIterator"}) in
 		print ctx "function $getIterator(o) { if( o instanceof Array ) return new %s(o); else return o.iterator(); }" array_iterator;
 		newline ctx;
 	end;
 	if has_feature ctx "use.$getKeyValueIterator" then begin
-		print ctx "function $getKeyValueIterator(o) { if( o instanceof Array ) return HxOverrides.keyValueIter(o); else return o.keyValueIterator(); }";
+		let hx_overrides = ctx.type_accessor (TClassDecl {null_class with cl_path = [],"HxOverrides"}) in
+		print ctx "function $getKeyValueIterator(o) { if( o instanceof Array ) return %s.keyValueIter(o); else return o.keyValueIterator(); }" hx_overrides;
 		newline ctx;
 	end;
 	if has_feature ctx "use.$bind" then begin
@@ -2066,11 +2156,14 @@ let generate js_gen com =
 		has_dollar_underscore := true
 	end;
 	List.iter (gen_block_element ~newline_after:true ~keep_blocks:(ctx.es_version >= 6) ctx) (List.rev ctx.inits);
-	List.iter (generate_static ctx) (List.rev ctx.statics);
-	(match com.main.main_expr with
+	let statics = List.rev ctx.statics in
+	(match esm with
+	| Some (_,group) when group.id <> 0 -> generate_esm_statics ctx group statics
+	| _ -> List.iter (generate_static ctx) statics);
+	(match main with
 	| None -> ()
 	| Some e -> gen_expr ctx e; newline ctx);
-	if ctx.js_modern then begin
+	if ctx.js_modern && esm = None then begin
 		let closureArgs =
 			if has_feature ctx "js.Lib.global" || defined_global then
 				closureArgs
@@ -2098,6 +2191,16 @@ let generate js_gen com =
 			newline ctx
 		) !toplevelExposed
 	);
+	Option.may (fun _ ->
+		let bindings = List.filter_map (function
+			| TClassDecl {cl_kind = KModuleFields _} -> None
+			| TClassDecl c when generates_class ctx c -> Some (s_path ctx (get_generated_class_path c))
+			| TEnumDecl e when not (has_enum_flag e EnExtern) -> Some (s_path ctx e.e_path)
+			| _ -> None
+		) types in
+		let names = List.map fst imports @ bindings in
+		if names <> [] then print ctx "export { %s };\n" (String.concat ", " names)
+	) esm;
 
 	(match ctx.smap with
 	| Some smap when Gctx.defined_value_safe com Define.SourceMap = "inline" ->
@@ -2111,5 +2214,36 @@ let generate js_gen com =
 	| None -> try Sys.remove (com.file ^ ".map") with _ -> ());
 	flush ctx;
 	Option.may (fun chan -> close_out chan) ctx.chan
-	)
+
+let generate js_gen com =
+	let esm = Gctx.defined com Define.JsEsm in
+	match js_gen with
+	| Some _ when esm -> abort "-D js-esm cannot be combined with a custom JS generator" null_pos
+	| Some g -> g ()
+	| None ->
+		let es_version = Gctx.get_es_version com.defines in
+		if esm then begin
+			if es_version < 6 || not (Filename.check_suffix com.file ".mjs") then
+				abort "-D js-esm requires -D js-es=6 and an .mjs output file" null_pos;
+			if Gctx.defined com Define.JsClassic || Gctx.defined com Define.JsUnflatten then
+				abort "-D js-esm is incompatible with js-classic and js-unflatten" null_pos;
+			List.iter (fun t ->
+				let info = t_infos t in
+				if Meta.has Meta.JsRequire info.mt_meta && is_directly_used com info.mt_meta then
+					abort "-D js-esm requires @:js.import for JavaScript module imports" info.mt_pos
+			) com.types
+		end;
+		if es_version >= 6 then ES6Ctors.rewrite_ctors com;
+		let imports = prepare_imports com in
+		if esm then begin
+			let plan = GenjsEsm.make com in
+			Array.iter (fun (group : GenjsEsm.group) ->
+				let imports = List.filter_map (fun (path,import) ->
+					if Hashtbl.find_opt plan.owners path = Some group.id then Some import else None
+				) imports in
+				let main = if group.id = 0 then com.main.main_expr else None in
+				generate_file ~esm:(plan,group) {com with file = group.file} es_version imports group.types main
+			) plan.groups
+		end else
+			generate_file com es_version (List.map snd imports) com.types com.main.main_expr
 

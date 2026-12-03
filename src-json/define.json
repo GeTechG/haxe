@@ -524,6 +524,12 @@
 		"links": ["https://haxe.org/manual/target-javascript-es6.html"]
 	},
 	{
+		"name": "JsEsm",
+		"define": "js-esm",
+		"doc": "Emit experimental native ES modules with `js.Syntax.dynamicImport`. Requires ES6 and an .mjs output path.",
+		"platforms": ["js"]
+	},
+	{
 		"name": "JsEnumsAsArrays",
 		"define": "js-enums-as-arrays",
 		"doc": "Generate enum representation as array instead of as object.",

@@ -1,0 +1,8 @@
+-main Main
+-dce full
+-D js-es=6
+-D js-esm
+-D source-map
+-w -WStaticInitOrder
+-js bin/main.mjs
+--cmd node --enable-source-maps verify.mjs

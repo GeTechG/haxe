@@ -1,0 +1,6 @@
+-main Main
+-dce full
+-D js-es=6
+-w -WStaticInitOrder
+-js bin/stock.js
+--cmd node bin/stock.js
