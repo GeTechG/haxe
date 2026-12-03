@@ -1,0 +1,5 @@
+-main Invalid
+-dce full
+-D js-es=6
+-D js-esm
+-js bin/invalid.mjs

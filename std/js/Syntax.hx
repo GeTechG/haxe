@@ -31,6 +31,16 @@ import haxe.extern.Rest;
 @:noClosure
 extern class Syntax {
 	/**
+		Load the module containing `type`, then run `callback`.
+
+		Requires `-D js-esm`. Pass a Haxe class directly, for example
+		`Syntax.dynamicImport(Scene, () -> Scene.start())`. Use an inline function
+		to reference the class after loading. Other callback arguments are evaluated
+		before loading, as in a normal function call. The callback receives no arguments.
+	**/
+	static function dynamicImport<T, R>(type:Class<T>, callback:() -> R):js.lib.Promise<R>;
+
+	/**
 		Inject `code` directly into generated source.
 
 		`code` must be a string constant.

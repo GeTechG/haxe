@@ -1,0 +1,4 @@
+modes-each.hxml
+-D js-es=6
+-D js-unflatten
+-js bin/modes.mjs

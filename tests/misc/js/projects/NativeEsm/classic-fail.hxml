@@ -1,0 +1,4 @@
+modes-each.hxml
+-D js-es=6
+-D js-classic
+-js bin/modes.mjs
