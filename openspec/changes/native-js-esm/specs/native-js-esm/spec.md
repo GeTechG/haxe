@@ -29,7 +29,7 @@ The JS target SHALL produce native ES modules when compiled with `-D js-esm`.
 
 ### Requirement: Preserve initialization order
 
-The generated modules SHALL run class and static field initializers in the stock JS order within each loaded group of types.
+The generated modules SHALL run eager initializers in stock JS order and defer a late static field initializer that directly references another type in its dependency cycle until first access.
 
 #### Scenario: Eager initializers form a dependency cycle
 
@@ -39,7 +39,7 @@ The generated modules SHALL run class and static field initializers in the stock
 #### Scenario: Deferred types have a shared or cyclic dependency
 
 - **WHEN** deferred types share initializers or are imported more than once
-- **THEN** each initializer executes once and its effects are visible to the callback
+- **THEN** each initializer executes once, including cyclic static field initializers that first run when the callback accesses the field
 
 ### Requirement: Apply DCE across the build
 
