@@ -34,8 +34,9 @@ extern class Syntax {
 		Load the module containing `type`, then run `callback`.
 
 		Requires `-D js-esm`. Pass a Haxe class directly, for example
-		`Syntax.dynamicImport(Scene, () -> Scene.start())`. A class used through
-		ordinary runtime references can already be loaded when this call runs.
+		`Syntax.dynamicImport(Scene, () -> Scene.start())`. Use an inline function
+		to reference the class after loading. Other callback arguments are evaluated
+		before loading, as in a normal function call. The callback receives no arguments.
 	**/
 	static function dynamicImport<T, R>(type:Class<T>, callback:() -> R):js.lib.Promise<R>;
 

@@ -526,7 +526,7 @@
 	{
 		"name": "JsEsm",
 		"define": "js-esm",
-		"doc": "Emit experimental native ES modules with `js.Syntax.dynamicImport`. Requires ES6 and an .mjs output path.",
+		"doc": "Emit experimental native ES modules with `js.Syntax.dynamicImport`. Requires ES6 and an .mjs output path. Use `@:js.import` for external modules. `@:expose` publishes to `globalThis`.",
 		"platforms": ["js"]
 	},
 	{

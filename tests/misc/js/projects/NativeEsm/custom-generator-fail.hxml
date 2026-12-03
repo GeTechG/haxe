@@ -1,0 +1,4 @@
+modes-each.hxml
+-D js-es=6
+--macro Modes.customGenerator()
+-js bin/modes.mjs

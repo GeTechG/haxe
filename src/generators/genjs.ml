@@ -942,20 +942,24 @@ and gen_syntax ctx meth args pos =
 			| Some id -> id
 			| None -> abort "js.Syntax.dynamicImport target has no generated code" target.epos
 		in
-		if id = group.id then begin
-			spr ctx "Promise.resolve().then(";
+		let emit_load () =
+			if id = group.id then spr ctx "Promise.resolve()"
+			else print ctx "import(\"%s\")" (GenjsEsm.specifier plan.groups.(id))
+		in
+		(match (Texpr.skip callback).eexpr with
+		| TFunction _ ->
+			emit_load ();
+			let argument = if id = group.id then "()" else GenjsEsm.import_name id in
+			print ctx ".then(%s => (" argument;
 			gen_value ctx callback;
-			spr ctx ")"
-		end else begin
-			print ctx "import(\"%s\").then(" (GenjsEsm.specifier plan.groups.(id));
-			(match (Texpr.skip callback).eexpr with
-			| TFunction _ ->
-				print ctx "%s => (" (GenjsEsm.import_name id);
-				gen_value ctx callback;
-				spr ctx ")()"
-			| _ -> gen_value ctx callback);
-			spr ctx ")"
-		end
+			spr ctx ")())"
+		| _ ->
+			(* Evaluate the argument at the call site and invoke it after loading. *)
+			spr ctx "(($hxCallback) => ";
+			emit_load ();
+			spr ctx ".then(() => $hxCallback()))(";
+			gen_value ctx callback;
+			spr ctx ")")
 	| "construct", cl :: params ->
 		spr ctx "new ";
 		begin

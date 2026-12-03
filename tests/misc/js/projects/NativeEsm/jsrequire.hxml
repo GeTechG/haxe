@@ -1,0 +1,5 @@
+-main Modes
+-dce full
+-D mode_require
+-js bin/require.js
+--cmd node bin/require.js

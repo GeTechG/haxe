@@ -1,0 +1,1 @@
+-D js-esm requires -D js-es=6 and an .mjs output file

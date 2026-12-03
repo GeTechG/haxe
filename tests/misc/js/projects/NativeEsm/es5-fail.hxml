@@ -1,0 +1,3 @@
+modes-each.hxml
+-D js-es=5
+-js bin/modes.mjs
