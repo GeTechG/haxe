@@ -65,9 +65,18 @@ class TestSocket extends utest.Test {
 		} catch (_:haxe.Exception) {}
 	}
 
-	static function withProcessChurn(body:Void->Void) {
+	static function withProcessChurn(body:(Void->Int)->Void) {
 		final started = new sys.thread.Lock();
 		final stop = new sys.thread.Lock();
+		final countLock = new sys.thread.Mutex();
+		var spawnCount = 0;
+		var churnErr:String = null;
+		function getSpawns():Int {
+			countLock.acquire();
+			final n = spawnCount;
+			countLock.release();
+			return n;
+		}
 		final spawner = new eval.vm.NativeThread(() -> {
 			var first = true;
 			var prev:sys.io.Process = null;
@@ -84,12 +93,16 @@ class TestSocket extends utest.Test {
 						prev.close();
 					}
 					prev = curr;
+					countLock.acquire();
+					spawnCount++;
+					countLock.release();
 					if (first) {
 						first = false;
 						started.release();
 					}
 				}
-			} catch (_:haxe.Exception) {
+			} catch (e:haxe.Exception) {
+				churnErr = e.message;
 				if (first) {
 					first = false;
 					started.release();
@@ -103,8 +116,14 @@ class TestSocket extends utest.Test {
 			}
 		});
 		started.wait();
+		if (churnErr != null) {
+			stop.release();
+			eval.vm.NativeThread.join(spawner);
+			Assert.fail('process churn worker failed to start: $churnErr');
+			return;
+		}
 		try {
-			body();
+			body(getSpawns);
 		} catch (e:haxe.Exception) {
 			stop.release();
 			eval.vm.NativeThread.join(spawner);
@@ -112,6 +131,8 @@ class TestSocket extends utest.Test {
 		}
 		stop.release();
 		eval.vm.NativeThread.join(spawner);
+		Assert.isNull(churnErr, churnErr);
+		Assert.isTrue(getSpawns() > 0);
 	}
 
 	public function testSelectSurvivesProcessSignals() {
@@ -125,6 +146,12 @@ class TestSocket extends utest.Test {
 			sockets.push(s);
 			return s;
 		}
+		function closeTracked(s:Socket) {
+			if (s == null)
+				return;
+			sockets.remove(s);
+			closeQuietly(s);
+		}
 		final server = track(new Socket());
 		server.bind(localhost, 0);
 		server.listen(4);
@@ -132,16 +159,25 @@ class TestSocket extends utest.Test {
 
 		// Pre-allocate a connected wakeup pair before process churn so signaling
 		// the negative-timeout select never needs to open or connect a new socket.
-		final wakeListener = track(new Socket());
-		wakeListener.bind(localhost, 0);
-		wakeListener.listen(1);
-		final wakeWrite = track(new Socket());
-		wakeWrite.connect(localhost, wakeListener.host().port);
-		final wakeRead = track(wakeListener.accept());
+		final wakeListener = new Socket();
+		var wakeWrite:Socket = null;
+		var wakeRead:Socket = null;
+		try {
+			wakeListener.bind(localhost, 0);
+			wakeListener.listen(1);
+			wakeWrite = track(new Socket());
+			wakeWrite.connect(localhost, wakeListener.host().port);
+			wakeRead = track(wakeListener.accept());
+		} catch (e:haxe.Exception) {
+			closeQuietly(wakeListener);
+			for (s in sockets)
+				closeQuietly(s);
+			throw e;
+		}
 		closeQuietly(wakeListener);
 
 		try {
-			withProcessChurn(() -> {
+			withProcessChurn(_ -> {
 				// Positive timeout on an idle socket must wait out the timeout without EINTR.
 				for (_ in 0...3) {
 					final t0 = haxe.Timer.stamp();
@@ -168,7 +204,7 @@ class TestSocket extends utest.Test {
 				final ready1 = try {
 					Socket.select([server], [], [], 0.5);
 				} catch (e:haxe.Exception) {
-					closeQuietly(server);
+					closeTracked(server);
 					eval.vm.NativeThread.join(connector1);
 					throw e;
 				};
@@ -188,11 +224,17 @@ class TestSocket extends utest.Test {
 				}
 
 				// Negative (infinite) timeout resumes across signals until a peer connects.
+				final wakeLock = new sys.thread.Mutex();
+				var wakeSent = false;
 				function wake() {
-					try {
-						wakeWrite.output.writeByte(1);
-					} catch (_:haxe.Exception) {
-						closeQuietly(wakeWrite);
+					wakeLock.acquire();
+					final shouldSend = !wakeSent;
+					wakeSent = true;
+					wakeLock.release();
+					if (shouldSend) {
+						try {
+							wakeWrite.output.writeByte(1);
+						} catch (_:haxe.Exception) {}
 					}
 				}
 				final client2 = track(new Socket());
@@ -220,7 +262,7 @@ class TestSocket extends utest.Test {
 				} catch (e:haxe.Exception) {
 					done2.release();
 					wake();
-					closeQuietly(server);
+					closeTracked(server);
 					eval.vm.NativeThread.join(connector2);
 					eval.vm.NativeThread.join(watchdog2);
 					throw e;
@@ -271,13 +313,19 @@ class TestSocket extends utest.Test {
 			sockets.push(s);
 			return s;
 		}
+		function closeTracked(s:Socket) {
+			if (s == null)
+				return;
+			sockets.remove(s);
+			closeQuietly(s);
+		}
 		final server = track(new Socket());
 		server.bind(localhost, 0);
 		server.listen(1);
 		final port = server.host().port;
 
 		try {
-			withProcessChurn(() -> {
+			withProcessChurn(getSpawns -> {
 				// Timed accept expires instead of throwing EINTR or resetting indefinitely.
 				server.setTimeout(0.00015);
 				final acceptStart = haxe.Timer.stamp();
@@ -317,7 +365,7 @@ class TestSocket extends utest.Test {
 				final accepted = try {
 					track(server.accept());
 				} catch (e:haxe.Exception) {
-					closeQuietly(server);
+					closeTracked(server);
 					eval.vm.NativeThread.join(peer);
 					throw e;
 				};
@@ -333,7 +381,7 @@ class TestSocket extends utest.Test {
 					accepted.output.writeByte(firstByte);
 					accepted.output.writeFullBytes(rest, 0, 4);
 				} catch (e:haxe.Exception) {
-					closeQuietly(accepted);
+					closeTracked(accepted);
 					eval.vm.NativeThread.join(peer);
 					throw e;
 				}
@@ -382,7 +430,7 @@ class TestSocket extends utest.Test {
 				try {
 					blockedClient.connect(localhost, backlogPort);
 				} catch (e:haxe.Exception) {
-					closeQuietly(backlogServer);
+					closeTracked(backlogServer);
 					eval.vm.NativeThread.join(accepter);
 					throw e;
 				}
@@ -414,15 +462,24 @@ class TestSocket extends utest.Test {
 
 				// Interrupted connect reports asynchronous SO_ERROR when the listener closes.
 				for (_ in 0...2) {
-					final refusedServer = track(new Socket());
-					refusedServer.bind(localhost, 0);
-					refusedServer.listen(1);
-					final refusedPort = refusedServer.host().port;
-					final refusedPending = [for (_ in 0...2) {
-						final s = track(new Socket());
-						s.connect(localhost, refusedPort);
-						s;
-					}];
+					final refusedServer = new Socket();
+					final refusedPending:Array<Socket> = [];
+					var refusedPort = 0;
+					try {
+						refusedServer.bind(localhost, 0);
+						refusedServer.listen(1);
+						refusedPort = refusedServer.host().port;
+						for (_ in 0...2) {
+							final s = new Socket();
+							s.connect(localhost, refusedPort);
+							refusedPending.push(s);
+						}
+					} catch (e:haxe.Exception) {
+						closeQuietly(refusedServer);
+						for (s in refusedPending)
+							closeQuietly(s);
+						throw e;
+					}
 					final armClose = new sys.thread.Lock();
 					final closer = new eval.vm.NativeThread(() -> {
 						armClose.wait();
@@ -433,6 +490,7 @@ class TestSocket extends utest.Test {
 					});
 					final refusedClient = track(new Socket());
 					refusedClient.setTimeout(0.002);
+					final spawnsBefore = getSpawns();
 					final refusedStart = haxe.Timer.stamp();
 					var refusedErr:String = null;
 					armClose.release();
@@ -442,7 +500,9 @@ class TestSocket extends utest.Test {
 						refusedErr = e.message;
 					}
 					final refusedElapsed = haxe.Timer.stamp() - refusedStart;
+					final spawnsDuring = getSpawns() - spawnsBefore;
 					eval.vm.NativeThread.join(closer);
+					Assert.isTrue(spawnsDuring > 0, "expected child process churn while connect was pending");
 					Assert.notNull(refusedErr, "expected SO_ERROR after listener closed");
 					if (refusedErr != null) {
 						Assert.equals(-1, refusedErr.indexOf("Interrupted system call"), refusedErr);
@@ -493,7 +553,7 @@ class TestSocket extends utest.Test {
 						sent += toWrite;
 					}
 				} catch (e:haxe.Exception) {
-					closeQuietly(sender);
+					closeTracked(sender);
 					eval.vm.NativeThread.join(drainer);
 					throw e;
 				}
@@ -541,7 +601,7 @@ class TestSocket extends utest.Test {
 			highServer.bind(new Host("127.0.0.1"), 0);
 			highServer.listen(1);
 			highServer.setTimeout(0.00015);
-			withProcessChurn(() -> {
+			withProcessChurn(_ -> {
 				final t0 = haxe.Timer.stamp();
 				var highAcceptErr:String = null;
 				try {
