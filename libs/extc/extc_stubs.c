@@ -644,8 +644,8 @@ CAMLprim value extc_poll_socket( value sock, value write, value timeout_ms ) {
 	ret = poll(&pfd, 1, t);
 	if (ret == -1) err = errno;
 	caml_leave_blocking_section();
-	if (ret == -1) caml_unix_error(err, "poll", Nothing);
-	if (ret > 0 && (pfd.revents & POLLNVAL)) caml_unix_error(EBADF, "poll", Nothing);
+	if (ret == -1) unix_error(err, "poll", Nothing);
+	if (ret > 0 && (pfd.revents & POLLNVAL)) unix_error(EBADF, "poll", Nothing);
 	return Val_bool(ret > 0);
 #endif
 }
@@ -674,7 +674,7 @@ CAMLprim value extc_recv_nonblock( value sock, value buff, value ofs, value len 
 	caml_leave_blocking_section();
 	if (ret == -1) {
 		if (err == EAGAIN || err == EWOULDBLOCK) CAMLreturn(Val_int(-1));
-		caml_unix_error(err, "recv", Nothing);
+		unix_error(err, "recv", Nothing);
 	}
 	memmove(&Byte(buff, pos), iobuf, (size_t)ret);
 	CAMLreturn(Val_int((int)ret));
@@ -705,7 +705,7 @@ CAMLprim value extc_send_nonblock( value sock, value buff, value ofs, value len 
 	caml_leave_blocking_section();
 	if (ret == -1) {
 		if (err == EAGAIN || err == EWOULDBLOCK) return Val_int(-1);
-		caml_unix_error(err, "send", Nothing);
+		unix_error(err, "send", Nothing);
 	}
 	return Val_int((int)ret);
 #endif

@@ -71,18 +71,25 @@ class TestSocket extends utest.Test {
 		final spawner = new eval.vm.NativeThread(() -> {
 			var first = true;
 			var prev:sys.io.Process = null;
-			while (!stop.wait(0.0)) {
-				final curr = new sys.io.Process("sleep", ["10"]);
-				try {
-					curr.kill();
-				} catch (_:haxe.Exception) {}
-				if (prev != null) {
+			try {
+				while (!stop.wait(0.0)) {
+					final curr = new sys.io.Process("sleep", ["10"]);
 					try {
-						prev.exitCode();
+						curr.kill();
 					} catch (_:haxe.Exception) {}
-					prev.close();
+					if (prev != null) {
+						try {
+							prev.exitCode();
+						} catch (_:haxe.Exception) {}
+						prev.close();
+					}
+					prev = curr;
+					if (first) {
+						first = false;
+						started.release();
+					}
 				}
-				prev = curr;
+			} catch (_:haxe.Exception) {
 				if (first) {
 					first = false;
 					started.release();
@@ -122,6 +129,16 @@ class TestSocket extends utest.Test {
 		server.bind(localhost, 0);
 		server.listen(4);
 		final port = server.host().port;
+
+		// Pre-allocate a connected wakeup pair before process churn so signaling
+		// the negative-timeout select never needs to open or connect a new socket.
+		final wakeListener = track(new Socket());
+		wakeListener.bind(localhost, 0);
+		wakeListener.listen(1);
+		final wakeWrite = track(new Socket());
+		wakeWrite.connect(localhost, wakeListener.host().port);
+		final wakeRead = track(wakeListener.accept());
+		closeQuietly(wakeListener);
 
 		try {
 			withProcessChurn(() -> {
@@ -171,17 +188,12 @@ class TestSocket extends utest.Test {
 				}
 
 				// Negative (infinite) timeout resumes across signals until a peer connects.
-				final wakeServer = track(new Socket());
-				wakeServer.bind(localhost, 0);
-				wakeServer.listen(2);
-				final wakePort = wakeServer.host().port;
 				function wake() {
-					final w = new Socket();
 					try {
-						w.setTimeout(0.001);
-						w.connect(localhost, wakePort);
-					} catch (_:haxe.Exception) {}
-					closeQuietly(w);
+						wakeWrite.output.writeByte(1);
+					} catch (_:haxe.Exception) {
+						closeQuietly(wakeWrite);
+					}
 				}
 				final client2 = track(new Socket());
 				client2.setTimeout(0.002);
@@ -204,11 +216,11 @@ class TestSocket extends utest.Test {
 					}
 				});
 				final ready2 = try {
-					Socket.select([server, wakeServer], null, null, -1);
+					Socket.select([server, wakeRead], null, null, -1);
 				} catch (e:haxe.Exception) {
 					done2.release();
+					wake();
 					closeQuietly(server);
-					closeQuietly(wakeServer);
 					eval.vm.NativeThread.join(connector2);
 					eval.vm.NativeThread.join(watchdog2);
 					throw e;
@@ -401,41 +413,49 @@ class TestSocket extends utest.Test {
 				Assert.isTrue(connectElapsed >= 0.08 && connectElapsed < 2.0, 'unexpected connect timeout duration: $connectElapsed');
 
 				// Interrupted connect reports asynchronous SO_ERROR when the listener closes.
-				final refusedServer = track(new Socket());
-				refusedServer.bind(localhost, 0);
-				refusedServer.listen(1);
-				final refusedPort = refusedServer.host().port;
-				final refusedPending = [for (_ in 0...2) {
-					final s = track(new Socket());
-					s.connect(localhost, refusedPort);
-					s;
-				}];
-				final closer = new eval.vm.NativeThread(() -> {
-					Sys.sleep(0.12);
-					closeQuietly(refusedServer);
-					for (s in refusedPending)
-						closeQuietly(s);
-				});
-				final refusedClient = track(new Socket());
-				refusedClient.setTimeout(0.002);
-				final refusedStart = haxe.Timer.stamp();
-				var refusedErr:String = null;
-				try {
-					refusedClient.connect(localhost, refusedPort);
-				} catch (e:haxe.Exception) {
-					refusedErr = e.message;
-				}
-				final refusedElapsed = haxe.Timer.stamp() - refusedStart;
-				eval.vm.NativeThread.join(closer);
-				Assert.notNull(refusedErr, "expected SO_ERROR after listener closed");
-				if (refusedErr != null) {
-					Assert.equals(-1, refusedErr.indexOf("Interrupted system call"), refusedErr);
+				for (_ in 0...2) {
+					final refusedServer = track(new Socket());
+					refusedServer.bind(localhost, 0);
+					refusedServer.listen(1);
+					final refusedPort = refusedServer.host().port;
+					final refusedPending = [for (_ in 0...2) {
+						final s = track(new Socket());
+						s.connect(localhost, refusedPort);
+						s;
+					}];
+					final armClose = new sys.thread.Lock();
+					final closer = new eval.vm.NativeThread(() -> {
+						armClose.wait();
+						Sys.sleep(0.12);
+						closeQuietly(refusedServer);
+						for (s in refusedPending)
+							closeQuietly(s);
+					});
+					final refusedClient = track(new Socket());
+					refusedClient.setTimeout(0.002);
+					final refusedStart = haxe.Timer.stamp();
+					var refusedErr:String = null;
+					armClose.release();
+					try {
+						refusedClient.connect(localhost, refusedPort);
+					} catch (e:haxe.Exception) {
+						refusedErr = e.message;
+					}
+					final refusedElapsed = haxe.Timer.stamp() - refusedStart;
+					eval.vm.NativeThread.join(closer);
+					Assert.notNull(refusedErr, "expected SO_ERROR after listener closed");
+					if (refusedErr != null) {
+						Assert.equals(-1, refusedErr.indexOf("Interrupted system call"), refusedErr);
+						Assert.isTrue(
+							refusedErr.indexOf("Connection refused") >= 0 || refusedErr.indexOf("Connection reset") >= 0,
+							'expected connection failure from SO_ERROR, got: $refusedErr'
+						);
+					}
 					Assert.isTrue(
-						refusedErr.indexOf("Connection refused") >= 0 || refusedErr.indexOf("Connection reset") >= 0,
-						'expected connection failure from SO_ERROR, got: $refusedErr'
+						refusedElapsed >= 0.08 && refusedElapsed < 1.5,
+						'unexpected interrupted-connect refusal timing: $refusedElapsed'
 					);
 				}
-				Assert.isTrue(refusedElapsed < 1.5, 'connect waited for full timeout instead of SO_ERROR: $refusedElapsed');
 
 				// Timed send survives signals when the send buffer fills before the peer drains it.
 				final sendServer = track(new Socket());
@@ -480,35 +500,6 @@ class TestSocket extends utest.Test {
 				eval.vm.NativeThread.join(drainer);
 				Assert.isNull(receiverErr, receiverErr);
 				Assert.equals(totalBytes, receivedBytes);
-
-				// Single-socket EINTR retry paths work on descriptors >= 1024 (no FD_SETSIZE EINVAL).
-				if (Sys.systemName() == "Linux") {
-					final fillers:Array<sys.io.FileInput> = [];
-					var highServer:Socket = null;
-					try {
-						for (_ in 0...1025)
-							fillers.push(sys.io.File.read("/dev/null", true));
-						highServer = track(new Socket());
-					} catch (_:haxe.Exception) {}
-					for (f in fillers)
-						try f.close() catch (_:haxe.Exception) {}
-					if (highServer != null) {
-						highServer.bind(localhost, 0);
-						highServer.listen(1);
-						highServer.setTimeout(0.00015);
-						var highAcceptErr:String = null;
-						try {
-							track(highServer.accept());
-						} catch (e:haxe.Exception) {
-							highAcceptErr = e.message;
-						}
-						Assert.notNull(highAcceptErr);
-						if (highAcceptErr != null) {
-							Assert.equals(-1, highAcceptErr.indexOf("Interrupted system call"), highAcceptErr);
-							Assert.equals(-1, highAcceptErr.indexOf("Invalid argument"), highAcceptErr);
-						}
-					}
-				}
 			});
 		} catch (e:haxe.Exception) {
 			for (s in sockets)
@@ -517,6 +508,61 @@ class TestSocket extends utest.Test {
 		}
 		for (s in sockets)
 			closeQuietly(s);
+	}
+
+	public function testHighFdTimedAcceptSurvivesProcessSignals() {
+		if (Sys.systemName() != "Linux") {
+			Assert.pass();
+			return;
+		}
+		// Allocate >= 1025 dummy descriptors plus headroom BEFORE starting process churn
+		// so the signal worker never competes with descriptor exhaustion.
+		final fillers:Array<sys.io.FileInput> = [];
+		var highServer:Socket = null;
+		var hasCapacity = true;
+		try {
+			for (_ in 0...1025)
+				fillers.push(sys.io.File.read("/dev/null", true));
+			highServer = new Socket();
+			for (_ in 0...32)
+				fillers.push(sys.io.File.read("/dev/null", true));
+		} catch (_:haxe.Exception) {
+			hasCapacity = false;
+			closeQuietly(highServer);
+			highServer = null;
+		}
+		for (f in fillers)
+			try f.close() catch (_:haxe.Exception) {}
+		if (!hasCapacity || highServer == null) {
+			Assert.pass("skipped: file descriptor limit does not leave headroom above 1024");
+			return;
+		}
+		try {
+			highServer.bind(new Host("127.0.0.1"), 0);
+			highServer.listen(1);
+			highServer.setTimeout(0.00015);
+			withProcessChurn(() -> {
+				final t0 = haxe.Timer.stamp();
+				var highAcceptErr:String = null;
+				try {
+					final accepted = highServer.accept();
+					closeQuietly(accepted);
+				} catch (e:haxe.Exception) {
+					highAcceptErr = e.message;
+				}
+				final elapsed = haxe.Timer.stamp() - t0;
+				Assert.notNull(highAcceptErr);
+				if (highAcceptErr != null) {
+					Assert.equals(-1, highAcceptErr.indexOf("Interrupted system call"), highAcceptErr);
+					Assert.equals(-1, highAcceptErr.indexOf("Invalid argument"), highAcceptErr);
+				}
+				Assert.isTrue(elapsed >= 0.08 && elapsed < 2.0, 'unexpected high-fd accept timeout duration: $elapsed');
+			});
+		} catch (e:haxe.Exception) {
+			closeQuietly(highServer);
+			throw e;
+		}
+		closeQuietly(highServer);
 	}
 	#end
 
