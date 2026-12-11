@@ -25,7 +25,7 @@ When `sys.net.Socket.select` on eval is interrupted by a signal (`EINTR`), it SH
 - **THEN** the call still throws a catchable Haxe exception describing that error
 
 ### Requirement: Blocking socket accept, receive, and send retry across signal interruptions
-When `accept`, `receive`, `receiveChar`, `send`, or `sendChar` on an eval `sys.net.Socket` is interrupted by a signal (`EINTR`), it SHALL resume waiting instead of throwing an interrupted system call error, while still honoring any timeout configured via `setTimeout`.
+When `accept`, `receive`, `receiveChar`, `send`, or `sendChar` on an eval `sys.net.Socket` is interrupted by a signal (`EINTR`), it SHALL resume waiting without throwing an interrupted system call error. Timed `receive`/`send` retries SHALL honor the original `setTimeout` deadline; timed `accept` retries SHALL bound the readiness wait to the remaining deadline without mutating shared socket flags.
 
 #### Scenario: Timed accept, receive, or send interrupted by a child process exit
 - **WHEN** an eval program calls `accept`, `input.readBytes`, `input.readByte`, `output.writeBytes`, or `output.writeByte` on a socket with `setTimeout` configured while another thread spawns and reaps child processes
@@ -34,6 +34,10 @@ When `accept`, `receive`, `receiveChar`, `send`, or `sendChar` on an eval `sys.n
 #### Scenario: Timed accept or receive still expires when no peer activity occurs
 - **WHEN** an eval program sets a finite timeout via `setTimeout` and calls `accept` or reads from an idle socket while signals arrive repeatedly
 - **THEN** the call does not reset its timeout indefinitely and fails once the configured timeout elapses
+
+#### Scenario: Contested timed accept after readiness
+- **WHEN** a timed `accept` resumes after readiness is reported, but another acceptor consumes or the peer aborts the pending connection before `accept` dequeues it
+- **THEN** the retried `accept` may wait up to its configured `setTimeout` rather than mutating shared listening-socket flags
 
 ### Requirement: Interrupted socket connect completes asynchronously
 When `sys.net.Socket.connect` on eval is interrupted by a signal (`EINTR`), it SHALL wait for the in-progress connection attempt to finish within any configured send timeout and surface either success or the socket's actual connection error, rather than throwing an interrupted system call error.
