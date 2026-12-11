@@ -2297,9 +2297,92 @@ module StdSocket = struct
 		| VInstance {ikind = ISocket sock} -> sock
 		| _ -> unexpected_value vthis "NativeSocket"
 
+	let select_eintr read write others timeout =
+		if timeout > 0. && Float.is_finite timeout then
+			let deadline = Extc.time () +. timeout in
+			let rec loop remaining =
+				try
+					Unix.select read write others remaining
+				with Unix.Unix_error (Unix.EINTR, _, _) ->
+					let remaining = deadline -. Extc.time () in
+					if remaining > 0. then
+						loop remaining
+					else
+						poll ()
+			and poll () =
+				try
+					Unix.select read write others 0.
+				with Unix.Unix_error (Unix.EINTR, _, _) ->
+					poll ()
+			in
+			loop timeout
+		else
+			let rec loop () =
+				try
+					Unix.select read write others timeout
+				with Unix.Unix_error (Unix.EINTR, _, _) ->
+					loop ()
+			in
+			loop ()
+
+	let socket_timeout sock opt =
+		try Unix.getsockopt_float sock opt with Unix.Unix_error _ -> 0.
+
+	let wait_socket_ready ~write ?(except = false) sock deadline timeout_err cmd =
+		let remaining = deadline -. Extc.time () in
+		if not (remaining > 0.) then
+			raise (Unix.Unix_error (timeout_err, cmd, ""));
+		let r, w, o =
+			if write then
+				select_eintr [] [sock] (if except then [sock] else []) remaining
+			else
+				select_eintr [sock] [] (if except then [sock] else []) remaining
+		in
+		if r = [] && w = [] && o = [] then
+			raise (Unix.Unix_error (timeout_err, cmd, ""))
+
+	let retry_socket_io ~write sock opt cmd f =
+		let t0 = Extc.time () in
+		let rec loop_timed deadline =
+			wait_socket_ready ~write sock deadline Unix.EAGAIN cmd;
+			try
+				f ()
+			with Unix.Unix_error (Unix.EINTR, _, _) ->
+				loop_timed deadline
+		in
+		let rec loop_untimed () =
+			try
+				f ()
+			with Unix.Unix_error (Unix.EINTR, _, _) ->
+				loop_untimed ()
+		in
+		try
+			f ()
+		with Unix.Unix_error (Unix.EINTR, _, _) ->
+			let timeout = socket_timeout sock opt in
+			if timeout > 0. && Float.is_finite timeout then
+				loop_timed (t0 +. timeout)
+			else
+				loop_untimed ()
+
+	let connect_eintr sock addr =
+		let t0 = Extc.time () in
+		try
+			Unix.connect sock addr
+		with Unix.Unix_error (Unix.EINTR, _, _) ->
+			(* An interrupted connect(2) continues asynchronously; wait for completion and check SO_ERROR. *)
+			let timeout = socket_timeout sock Unix.SO_SNDTIMEO in
+			if timeout > 0. && Float.is_finite timeout then
+				wait_socket_ready ~write:true ~except:true sock (t0 +. timeout) Unix.EINPROGRESS "connect"
+			else
+				ignore (select_eintr [] [sock] [sock] (-1.));
+			match Unix.getsockopt_error sock with
+			| None -> ()
+			| Some err -> raise (Unix.Unix_error (err, "connect", ""))
+
 	let accept = vifun0 (fun vthis ->
 		let this = this vthis in
-		let socket,_ = catch_unix_error Unix.accept this in
+		let socket,_ = catch_unix_error (fun () -> retry_socket_io ~write:false this Unix.SO_RCVTIMEO "accept" (fun () -> Unix.accept this)) () in
 		encode_instance key_eval_vm_NativeSocket ~kind:(ISocket socket)
 	)
 
@@ -2322,7 +2405,7 @@ module StdSocket = struct
 		let this = this vthis in
 		let host = decode_i32 host in
 		let port = decode_int port in
-		catch_unix_error (Unix.connect this) (ADDR_INET (StdHost.int32_addr host,port));
+		catch_unix_error (connect_eintr this) (ADDR_INET (StdHost.int32_addr host,port));
 		vnull
 	)
 
@@ -2358,12 +2441,13 @@ module StdSocket = struct
 		let buf = decode_bytes buf in
 		let pos = decode_int pos in
 		let len = decode_int len in
-		vint (catch_unix_error (Unix.recv this buf pos len) [])
+		vint (catch_unix_error (fun () -> retry_socket_io ~write:false this Unix.SO_RCVTIMEO "recv" (fun () -> Unix.recv this buf pos len [])) ())
 	)
 
 	let receiveChar = vifun0 (fun vthis ->
+		let this = this vthis in
 		let buf = Bytes.make 1 '\000' in
-		ignore(catch_unix_error (Unix.recv (this vthis) buf 0 1) []);
+		ignore(catch_unix_error (fun () -> retry_socket_io ~write:false this Unix.SO_RCVTIMEO "recv" (fun () -> Unix.recv this buf 0 1 [])) ());
 		vint (int_of_char (Bytes.unsafe_get buf 0))
 	)
 
@@ -2383,7 +2467,10 @@ module StdSocket = struct
 		let write = List.map pair (decode_optional_array write) in
 		let others = List.map pair (decode_optional_array others) in
 		let timeout = match timeout with VNull -> 0. | VInt i -> float_of_int i | VFloat f -> f | _ -> unexpected_value timeout "number" in
-		let read',write',others' = catch_unix_error (Unix.select (List.map fst read) (List.map fst write) (List.map fst others)) timeout in
+		let read_fds = List.map fst read in
+		let write_fds = List.map fst write in
+		let other_fds = List.map fst others in
+		let read',write',others' = catch_unix_error (select_eintr read_fds write_fds other_fds) timeout in
 		let read = List.map (fun sock -> List.assq sock read) read' in
 		let write = List.map (fun sock -> List.assq sock write) write' in
 		let others = List.map (fun sock -> List.assq sock others) others' in
@@ -2399,13 +2486,14 @@ module StdSocket = struct
 		let buf = decode_bytes buf in
 		let pos = decode_int pos in
 		let len = decode_int len in
-		vint (catch_unix_error (Unix.send this buf pos len) [])
+		vint (catch_unix_error (fun () -> retry_socket_io ~write:true this Unix.SO_SNDTIMEO "send" (fun () -> Unix.send this buf pos len [])) ())
 	)
 
 	let sendChar = vifun1 (fun vthis char ->
 		let this = this vthis in
 		let char = decode_int char in
-		ignore(catch_unix_error (Unix.send this (Bytes.make 1 (char_of_int char)) 0 1) []);
+		let buf = Bytes.make 1 (char_of_int char) in
+		ignore(catch_unix_error (fun () -> retry_socket_io ~write:true this Unix.SO_SNDTIMEO "send" (fun () -> Unix.send this buf 0 1 [])) ());
 		VNull
 	)
 
