@@ -22,4 +22,4 @@ None.
 
 ## Impact
 
-Affects eval's native socket implementation in `src/macro/eval/evalStdLib.ml` and regression coverage in `tests/sys/src/net/TestSocket.hx`.
+Affects eval's native socket implementation in `src/macro/eval/evalStdLib.ml`, POSIX socket polling/non-blocking helpers in `libs/extc/`, and regression coverage in `tests/sys/src/net/TestSocket.hx`.

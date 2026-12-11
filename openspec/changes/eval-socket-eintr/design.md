@@ -13,7 +13,7 @@ See `proposal.md` for motivation. In `src/macro/eval/evalStdLib.ml`, `StdSocket`
 
 **Non-Goals:**
 - Changing the existing `StdSocket.setTimeout` millisecond-to-second scaling behavior or non-socket `Unix.*` APIs (such as `Sys.sleep` or `evalSsl.ml`).
-- Adding new native C stubs or dependencies; everything uses OCaml's `Unix` module and `Extc.time ()`.
+- Adding new external opam or system library dependencies (only small POSIX `<poll.h>` / `MSG_DONTWAIT` helpers in `libs/extc/`).
 
 ## Decisions
 
@@ -22,21 +22,23 @@ See `proposal.md` for motivation. In `src/macro/eval/evalStdLib.ml`, `StdSocket`
    - For negative, zero, or non-finite timeouts, retry `Unix.select` with the original `timeout` value.
    - *Alternative considered:* Returning `([], [], [])` immediately when `remaining <= 0.`. Rejected because readiness that arrived just before the interrupting signal would be dropped.
 
-2. **Timed `accept`/`recv`/`send` retry via `select_eintr` on `EINTR` without mutating `SO_RCVTIMEO`/`SO_SNDTIMEO`**
+2. **Single-socket readiness via `Extc.poll_socket` (`poll(2)` on Unix) and non-blocking `recv`/`send` retries**
    - Record `t0 = Extc.time ()` before the initial blocking syscall. On `EINTR`, read the socket's configured timeout (`Unix.getsockopt_float sock SO_RCVTIMEO` or `SO_SNDTIMEO`, falling back to `0.` if unsupported).
-   - If the timeout is `<= 0.`, retry the syscall directly (zero overhead and no `FD_SETSIZE` dependency when no timeout is set).
-   - If the timeout is `> 0.`, compute `deadline = t0 +. timeout`, wait for readability (`accept`/`recv`) or writability (`send`) via `select_eintr` for `remaining = deadline -. Extc.time ()`, and raise `Unix.Unix_error (Unix.EAGAIN, cmd, "")` if the deadline elapses without readiness.
-   - *Alternative considered:* Calling `Unix.setsockopt_float` to shrink `SO_RCVTIMEO`/`SO_SNDTIMEO` before each retry and restoring it afterward. Rejected because mutating socket options is non-atomic across threads and fragile on errors or concurrent close.
-   - *Alternative considered:* Naively looping on `EINTR` without deadline tracking. Rejected because repeated signals shorter than `SO_RCVTIMEO`/`SO_SNDTIMEO` would reset the kernel timer forever and prevent timeouts from firing.
+   - If the timeout is `<= 0.`, retry the syscall directly (zero extra syscalls on the common untimed path).
+   - If the timeout is `> 0.`, compute `deadline = t0 +. timeout`, wait for readability (`accept`/`recv`) or writability (`send`) via `poll_socket_eintr` (`Extc.poll_socket` backed by POSIX `poll(2)` on Unix, which has no `FD_SETSIZE` 1024 descriptor limit; `select_eintr` on Windows where Winsock2 `select` has no descriptor-number limit), and raise `Unix.Unix_error (Unix.EAGAIN, cmd, "")` if the deadline elapses without readiness.
+   - For `recv`/`receiveChar` and `send`/`sendChar` on Unix, perform the post-readiness retry with `Extc.recv_nonblock` / `Extc.send_nonblock` (`MSG_DONTWAIT`) so a partial write or contended read never blocks for another full `SO_RCVTIMEO`/`SO_SNDTIMEO` and never mutates shared socket flags; if `EAGAIN`/`EWOULDBLOCK` is returned, loop back to `poll_socket_eintr` with the same `deadline`.
+   - For `accept`, POSIX `accept(2)` has no per-call non-blocking flag (`accept4`'s `SOCK_NONBLOCK` applies only to the accepted peer socket), so after `poll_socket_eintr` reports `POLLIN` we retry `Unix.accept` directly without mutating shared listening-socket flags.
+   - *Alternative considered:* Using `Unix.select` for single-socket readiness. Rejected because Linux `select(2)` rejects valid descriptors `>= 1024` with `EINVAL`.
+   - *Alternative considered:* Mutating `SO_RCVTIMEO`/`SO_SNDTIMEO` or `O_NONBLOCK` across retries. Rejected because mutating per-socket options is non-atomic across threads and fragile on errors or concurrent close.
 
 3. **Asynchronous completion for interrupted `connect`**
    - On Linux/POSIX, an interrupted `connect(2)` continues asynchronously in the kernel; calling `Unix.connect` a second time fails with `EALREADY` or `EISCONN`.
-   - On `EINTR` from `Unix.connect`, wait for the socket to become writable using `select_eintr` (using remaining `SO_SNDTIMEO` if `> 0.`, raising `Unix.Unix_error (Unix.EINPROGRESS, "connect", "")` on expiry, or `-1.` if no send timeout is set), then check `Unix.getsockopt_error sock` and raise `Unix.Unix_error (err, "connect", "")` if `Some err`.
+   - On `EINTR` from `Unix.connect`, wait for completion via `poll_socket_eintr` (using remaining `SO_SNDTIMEO` if `> 0.`, raising `Unix.Unix_error (Unix.EINPROGRESS, "connect", "")` on expiry, or `-1.` if no send timeout is set), then check `Unix.getsockopt_error sock` and raise `Unix.Unix_error (err, "connect", "")` if `Some err`.
 
 4. **Leave `StdSocket.close` unretried**
    - On Linux, `close(2)` always releases the file descriptor before returning `EINTR`; retrying could close a descriptor reused by another thread.
 
 ## Risks / Trade-offs
 
-- [Using `Unix.select` for timed `accept`/`recv`/`send`/`connect` fallback on `EINTR` is bounded by `FD_SETSIZE` (1024 on Linux)] → Only triggered when `EINTR` actually occurs on a socket that has `SO_RCVTIMEO`/`SO_SNDTIMEO` set (or during interrupted `connect`), matching OCaml `Unix`'s existing `select`-only multiplexing model. If `Unix.select` raises an error for any reason, `catch_unix_error` surfaces it cleanly as a Haxe exception.
-- [Existing `StdSocket.setTimeout` scales its argument by `1000.` in OCaml `Unix.setsockopt_float`] → Tests that exercise timed socket expiry must account for the existing `setTimeout` unit (passing fractional values such as `0.0002` for ~200 ms) so they run quickly without altering `setTimeout` behavior out of scope.
+- [POSIX `accept(2)` lacks a per-call non-blocking flag] → After `poll(2)` reports `POLLIN`, `Unix.accept` dequeues the pending connection immediately in single-acceptor code; only a concurrent acceptor racing on the same listening socket could cause `accept` to block again without mutating shared `O_NONBLOCK` flags.
+- [Existing `StdSocket.setTimeout` scales its argument by `1000.` in OCaml `Unix.setsockopt_float`] → Tests that exercise timed socket expiry must account for the existing `setTimeout` unit (passing fractional values such as `0.00015` for ~150 ms) so they run quickly without altering `setTimeout` behavior out of scope.
