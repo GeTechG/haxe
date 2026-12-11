@@ -31,7 +31,10 @@
 #	include <io.h>
 #else
 #	include <dlfcn.h>
+#	include <errno.h>
 #	include <limits.h>
+#	include <poll.h>
+#	include <sys/socket.h>
 #	include <unistd.h>
 #	include <string.h>
 #	include <termios.h>
@@ -41,6 +44,8 @@
 #	include <sys/times.h>
 #	include <sys/stat.h>
 #	include <caml/memory.h>
+#	include <caml/signals.h>
+#	include <caml/unixsupport.h>
 #endif
 #ifdef __APPLE__
 #	include <sys/param.h>
@@ -619,4 +624,89 @@ CAMLprim value sys_filetime( value file ) {
 	return caml_copy_double( (double)sbuf.st_mtim.tv_sec + (double)sbuf.st_mtim.tv_nsec / 1e9 );
 #	endif
 #	endif
+}
+
+CAMLprim value extc_poll_socket( value sock, value write, value timeout_ms ) {
+#ifdef _WIN32
+	(void)sock;
+	(void)write;
+	(void)timeout_ms;
+	caml_invalid_argument("extc_poll_socket is not available on Windows");
+#else
+	struct pollfd pfd;
+	int ret;
+	int err = 0;
+	int t = Int_val(timeout_ms);
+	pfd.fd = Int_val(sock);
+	pfd.events = Bool_val(write) ? POLLOUT : POLLIN;
+	pfd.revents = 0;
+	caml_enter_blocking_section();
+	ret = poll(&pfd, 1, t);
+	if (ret == -1) err = errno;
+	caml_leave_blocking_section();
+	if (ret == -1) caml_unix_error(err, "poll", Nothing);
+	if (ret > 0 && (pfd.revents & POLLNVAL)) caml_unix_error(EBADF, "poll", Nothing);
+	return Val_bool(ret > 0);
+#endif
+}
+
+CAMLprim value extc_recv_nonblock( value sock, value buff, value ofs, value len ) {
+#ifdef _WIN32
+	(void)sock;
+	(void)buff;
+	(void)ofs;
+	(void)len;
+	caml_invalid_argument("extc_recv_nonblock is not available on Windows");
+#else
+	CAMLparam1(buff);
+	ssize_t ret;
+	int err = 0;
+	int fd = Int_val(sock);
+	long pos = Long_val(ofs);
+	long numbytes = Long_val(len);
+	char iobuf[UNIX_BUFFER_SIZE];
+	if (pos < 0 || numbytes < 0 || pos > (long)caml_string_length(buff) - numbytes)
+		caml_invalid_argument("Extc.recv_nonblock");
+	if (numbytes > UNIX_BUFFER_SIZE) numbytes = UNIX_BUFFER_SIZE;
+	caml_enter_blocking_section();
+	ret = recv(fd, iobuf, (size_t)numbytes, MSG_DONTWAIT);
+	if (ret == -1) err = errno;
+	caml_leave_blocking_section();
+	if (ret == -1) {
+		if (err == EAGAIN || err == EWOULDBLOCK) CAMLreturn(Val_int(-1));
+		caml_unix_error(err, "recv", Nothing);
+	}
+	memmove(&Byte(buff, pos), iobuf, (size_t)ret);
+	CAMLreturn(Val_int((int)ret));
+#endif
+}
+
+CAMLprim value extc_send_nonblock( value sock, value buff, value ofs, value len ) {
+#ifdef _WIN32
+	(void)sock;
+	(void)buff;
+	(void)ofs;
+	(void)len;
+	caml_invalid_argument("extc_send_nonblock is not available on Windows");
+#else
+	ssize_t ret;
+	int err = 0;
+	int fd = Int_val(sock);
+	long pos = Long_val(ofs);
+	long numbytes = Long_val(len);
+	char iobuf[UNIX_BUFFER_SIZE];
+	if (pos < 0 || numbytes < 0 || pos > (long)caml_string_length(buff) - numbytes)
+		caml_invalid_argument("Extc.send_nonblock");
+	if (numbytes > UNIX_BUFFER_SIZE) numbytes = UNIX_BUFFER_SIZE;
+	memmove(iobuf, &Byte(buff, pos), (size_t)numbytes);
+	caml_enter_blocking_section();
+	ret = send(fd, iobuf, (size_t)numbytes, MSG_DONTWAIT);
+	if (ret == -1) err = errno;
+	caml_leave_blocking_section();
+	if (ret == -1) {
+		if (err == EAGAIN || err == EWOULDBLOCK) return Val_int(-1);
+		caml_unix_error(err, "send", Nothing);
+	}
+	return Val_int((int)ret);
+#endif
 }

@@ -57,6 +57,12 @@ external getch : bool -> int = "sys_getch"
 
 external filetime : string -> float = "sys_filetime"
 
+external poll_socket : Unix.file_descr -> bool -> int -> bool = "extc_poll_socket"
+
+external recv_nonblock : Unix.file_descr -> bytes -> int -> int -> int = "extc_recv_nonblock"
+
+external send_nonblock : Unix.file_descr -> bytes -> int -> int -> int = "extc_send_nonblock"
+
 (* support for backward compatibility *)
 let zlib_deflate_init lvl = zlib_deflate_init2 lvl 15
 let zlib_inflate_init() = zlib_inflate_init2 15

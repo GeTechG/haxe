@@ -2,7 +2,7 @@
 
 (library
 	(name extc)
-	(libraries extlib)
+	(libraries extlib unix)
 	(foreign_stubs
 		(language c)
 		(names extc_stubs))

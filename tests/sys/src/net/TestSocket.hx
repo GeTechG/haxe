@@ -139,64 +139,106 @@ class TestSocket extends utest.Test {
 				// Positive timeout returns ready socket when a peer connects mid-wait.
 				final client1 = track(new Socket());
 				client1.setTimeout(0.002);
+				var conn1Err:String = null;
 				final connector1 = new eval.vm.NativeThread(() -> {
 					try {
 						Sys.sleep(0.05);
 						client1.connect(localhost, port);
-					} catch (_:haxe.Exception) {}
+					} catch (e:haxe.Exception) {
+						conn1Err = e.message;
+					}
 				});
-				try {
-					final res = Socket.select([server], [], [], 0.5);
-					Assert.equals(1, res.read.length);
-					Assert.equals(server, res.read[0]);
+				final ready1 = try {
+					Socket.select([server], [], [], 0.5);
 				} catch (e:haxe.Exception) {
 					closeQuietly(server);
 					eval.vm.NativeThread.join(connector1);
 					throw e;
-				}
+				};
 				eval.vm.NativeThread.join(connector1);
+				Assert.isNull(conn1Err, conn1Err);
+				Assert.equals(1, ready1.read.length);
+				if (ready1.read.length == 1) {
+					Assert.equals(server, ready1.read[0]);
 
-				// Zero and null timeouts report the already-pending connection.
-				final zeroRes = Socket.select([server], null, null, 0);
-				Assert.equals(1, zeroRes.read.length);
-				final nullRes = Socket.select([server], null, null, null);
-				Assert.equals(1, nullRes.read.length);
+					// Zero and null timeouts report the already-pending connection.
+					final zeroRes = Socket.select([server], null, null, 0);
+					Assert.equals(1, zeroRes.read.length);
+					final nullRes = Socket.select([server], null, null, null);
+					Assert.equals(1, nullRes.read.length);
 
-				track(server.accept());
+					track(server.accept());
+				}
 
 				// Negative (infinite) timeout resumes across signals until a peer connects.
+				final wakeServer = track(new Socket());
+				wakeServer.bind(localhost, 0);
+				wakeServer.listen(2);
+				final wakePort = wakeServer.host().port;
+				function wake() {
+					final w = new Socket();
+					try {
+						w.setTimeout(0.001);
+						w.connect(localhost, wakePort);
+					} catch (_:haxe.Exception) {}
+					closeQuietly(w);
+				}
 				final client2 = track(new Socket());
 				client2.setTimeout(0.002);
+				final done2 = new sys.thread.Lock();
+				var conn2Err:String = null;
+				var timedOut2 = false;
 				final connector2 = new eval.vm.NativeThread(() -> {
 					try {
 						Sys.sleep(0.06);
 						client2.connect(localhost, port);
-					} catch (_:haxe.Exception) {}
+					} catch (e:haxe.Exception) {
+						conn2Err = e.message;
+						wake();
+					}
 				});
-				try {
-					final res = Socket.select([server], null, null, -1);
-					Assert.equals(1, res.read.length);
-					Assert.equals(server, res.read[0]);
+				final watchdog2 = new eval.vm.NativeThread(() -> {
+					if (!done2.wait(5.0)) {
+						timedOut2 = true;
+						wake();
+					}
+				});
+				final ready2 = try {
+					Socket.select([server, wakeServer], null, null, -1);
 				} catch (e:haxe.Exception) {
+					done2.release();
 					closeQuietly(server);
+					closeQuietly(wakeServer);
 					eval.vm.NativeThread.join(connector2);
+					eval.vm.NativeThread.join(watchdog2);
 					throw e;
-				}
+				};
+				done2.release();
 				eval.vm.NativeThread.join(connector2);
-				track(server.accept());
-
-				// Non-EINTR errors still surface as catchable Haxe exceptions.
-				final closed = new Socket();
-				closed.close();
-				var closedErr:String = null;
-				try {
-					Socket.select([closed], [], [], 0.05);
-				} catch (e:haxe.Exception) {
-					closedErr = e.message;
+				eval.vm.NativeThread.join(watchdog2);
+				Assert.isFalse(timedOut2, "negative-timeout select hit watchdog");
+				Assert.isNull(conn2Err, conn2Err);
+				Assert.equals(1, ready2.read.length);
+				if (ready2.read.length == 1 && ready2.read[0] == server) {
+					Assert.equals(server, ready2.read[0]);
+					track(server.accept());
+				} else {
+					Assert.fail('expected listening socket to be ready, got ${ready2.read.length} socket(s)');
 				}
-				Assert.notNull(closedErr);
-				Assert.equals(-1, closedErr.indexOf("Interrupted system call"), closedErr);
 			});
+
+			// Non-EINTR errors still surface as catchable Haxe exceptions (tested after churn
+			// stops so no concurrent subprocess pipe can reuse the closed descriptor).
+			final closed = new Socket();
+			closed.close();
+			var closedErr:String = null;
+			try {
+				Socket.select([closed], [], [], 0.05);
+			} catch (e:haxe.Exception) {
+				closedErr = e.message;
+			}
+			Assert.notNull(closedErr);
+			Assert.equals(-1, closedErr.indexOf("Interrupted system call"), closedErr);
 		} catch (e:haxe.Exception) {
 			for (s in sockets)
 				closeQuietly(s);
@@ -358,6 +400,43 @@ class TestSocket extends utest.Test {
 				Assert.equals(-1, connectErr.indexOf("Interrupted system call"), connectErr);
 				Assert.isTrue(connectElapsed >= 0.08 && connectElapsed < 2.0, 'unexpected connect timeout duration: $connectElapsed');
 
+				// Interrupted connect reports asynchronous SO_ERROR when the listener closes.
+				final refusedServer = track(new Socket());
+				refusedServer.bind(localhost, 0);
+				refusedServer.listen(1);
+				final refusedPort = refusedServer.host().port;
+				final refusedPending = [for (_ in 0...2) {
+					final s = track(new Socket());
+					s.connect(localhost, refusedPort);
+					s;
+				}];
+				final closer = new eval.vm.NativeThread(() -> {
+					Sys.sleep(0.12);
+					closeQuietly(refusedServer);
+					for (s in refusedPending)
+						closeQuietly(s);
+				});
+				final refusedClient = track(new Socket());
+				refusedClient.setTimeout(0.002);
+				final refusedStart = haxe.Timer.stamp();
+				var refusedErr:String = null;
+				try {
+					refusedClient.connect(localhost, refusedPort);
+				} catch (e:haxe.Exception) {
+					refusedErr = e.message;
+				}
+				final refusedElapsed = haxe.Timer.stamp() - refusedStart;
+				eval.vm.NativeThread.join(closer);
+				Assert.notNull(refusedErr, "expected SO_ERROR after listener closed");
+				if (refusedErr != null) {
+					Assert.equals(-1, refusedErr.indexOf("Interrupted system call"), refusedErr);
+					Assert.isTrue(
+						refusedErr.indexOf("Connection refused") >= 0 || refusedErr.indexOf("Connection reset") >= 0,
+						'expected connection failure from SO_ERROR, got: $refusedErr'
+					);
+				}
+				Assert.isTrue(refusedElapsed < 1.5, 'connect waited for full timeout instead of SO_ERROR: $refusedElapsed');
+
 				// Timed send survives signals when the send buffer fills before the peer drains it.
 				final sendServer = track(new Socket());
 				sendServer.bind(localhost, 0);
@@ -401,6 +480,35 @@ class TestSocket extends utest.Test {
 				eval.vm.NativeThread.join(drainer);
 				Assert.isNull(receiverErr, receiverErr);
 				Assert.equals(totalBytes, receivedBytes);
+
+				// Single-socket EINTR retry paths work on descriptors >= 1024 (no FD_SETSIZE EINVAL).
+				if (Sys.systemName() == "Linux") {
+					final fillers:Array<sys.io.FileInput> = [];
+					var highServer:Socket = null;
+					try {
+						for (_ in 0...1025)
+							fillers.push(sys.io.File.read("/dev/null", true));
+						highServer = track(new Socket());
+					} catch (_:haxe.Exception) {}
+					for (f in fillers)
+						try f.close() catch (_:haxe.Exception) {}
+					if (highServer != null) {
+						highServer.bind(localhost, 0);
+						highServer.listen(1);
+						highServer.setTimeout(0.00015);
+						var highAcceptErr:String = null;
+						try {
+							track(highServer.accept());
+						} catch (e:haxe.Exception) {
+							highAcceptErr = e.message;
+						}
+						Assert.notNull(highAcceptErr);
+						if (highAcceptErr != null) {
+							Assert.equals(-1, highAcceptErr.indexOf("Interrupted system call"), highAcceptErr);
+							Assert.equals(-1, highAcceptErr.indexOf("Invalid argument"), highAcceptErr);
+						}
+					}
+				}
 			});
 		} catch (e:haxe.Exception) {
 			for (s in sockets)
