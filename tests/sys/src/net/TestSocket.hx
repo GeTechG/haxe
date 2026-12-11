@@ -225,17 +225,15 @@ class TestSocket extends utest.Test {
 
 				// Negative (infinite) timeout resumes across signals until a peer connects.
 				final wakeLock = new sys.thread.Mutex();
-				var wakeSent = false;
 				function wake() {
 					wakeLock.acquire();
-					final shouldSend = !wakeSent;
-					wakeSent = true;
+					try {
+						wakeWrite.output.writeByte(1);
+					} catch (_:haxe.Exception) {}
+					try {
+						wakeWrite.shutdown(false, true);
+					} catch (_:haxe.Exception) {}
 					wakeLock.release();
-					if (shouldSend) {
-						try {
-							wakeWrite.output.writeByte(1);
-						} catch (_:haxe.Exception) {}
-					}
 				}
 				final client2 = track(new Socket());
 				client2.setTimeout(0.002);
@@ -465,35 +463,33 @@ class TestSocket extends utest.Test {
 					final refusedServer = new Socket();
 					final refusedPending:Array<Socket> = [];
 					var refusedPort = 0;
+					var refusedClient:Socket = null;
 					try {
 						refusedServer.bind(localhost, 0);
 						refusedServer.listen(1);
 						refusedPort = refusedServer.host().port;
 						for (_ in 0...2) {
 							final s = new Socket();
-							s.connect(localhost, refusedPort);
 							refusedPending.push(s);
+							s.connect(localhost, refusedPort);
 						}
+						refusedClient = track(new Socket());
+						refusedClient.setTimeout(0.002);
 					} catch (e:haxe.Exception) {
 						closeQuietly(refusedServer);
 						for (s in refusedPending)
 							closeQuietly(s);
 						throw e;
 					}
-					final armClose = new sys.thread.Lock();
 					final closer = new eval.vm.NativeThread(() -> {
-						armClose.wait();
 						Sys.sleep(0.12);
 						closeQuietly(refusedServer);
 						for (s in refusedPending)
 							closeQuietly(s);
 					});
-					final refusedClient = track(new Socket());
-					refusedClient.setTimeout(0.002);
 					final spawnsBefore = getSpawns();
 					final refusedStart = haxe.Timer.stamp();
 					var refusedErr:String = null;
-					armClose.release();
 					try {
 						refusedClient.connect(localhost, refusedPort);
 					} catch (e:haxe.Exception) {
