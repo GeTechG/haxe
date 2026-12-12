@@ -294,7 +294,56 @@ endif()
 		}
 	}
 
+	static function supportsBytecodeV7():Bool {
+		// Probe the selected runtime rather than assuming support from its version string.
+		final dir = Path.join([unitDir, 'bin/hl-v7-probe-${Std.random(0x3fffffff)}']);
+		FileSystem.createDirectory(dir);
+		final source = Path.join([dir, "HlV7Probe.hx"]);
+		final bytecode = Path.join([dir, "probe.hl"]);
+		File.saveContent(source, "class HlV7Probe { static function main() {} }\n");
+		try {
+			runCommand("haxe", ["-cp", dir, "-main", "HlV7Probe", "-hl", bytecode, "-D", "hl-ver=2.0.0"]);
+			final result = commandResult(hlBinary, [bytecode]);
+			final supported = classifyBytecodeProbe(result.exitCode, result.stdout + result.stderr);
+			deleteDirectoryRecursively(dir);
+			return supported;
+		} catch (e) {
+			deleteDirectoryRecursively(dir);
+			throw e;
+		}
+	}
+
+	static function classifyBytecodeProbe(exitCode:Int, output:String):Bool {
+		if (exitCode == 0)
+			return true;
+		if (output.contains("Unsupported bytecode version"))
+			return false;
+		throw 'HashLink bytecode v7 probe failed: $output';
+	}
+
+	static function bytecodeVersion(path:String):Int {
+		final input = File.read(path, true);
+		try {
+			if (input.readString(3) != "HLB")
+				throw 'Invalid HashLink bytecode header: $path';
+			final version = input.readByte();
+			input.close();
+			return version;
+		} catch (e) {
+			input.close();
+			throw e;
+		}
+	}
+
+	static function runCompatibleBytecode(path:String, supportsV7:Bool, run:Void->Void, reportSkip = true) {
+		if (supportsV7 || bytecodeVersion(path) <= 6)
+			run();
+		else if (reportSkip)
+			infoMsg('Skipping unsupported HashLink bytecode: $path');
+	}
+
 	static public function run(testArgs:Array<String>, haxeArgs:Array<String>) {
+		HlCompatibilityTest.run();
 		final msbuildPlatformArgIndex = testArgs.lastIndexOf("--msbuild-platform");
 		if (msbuildPlatformArgIndex != -1) {
 			msbuildPlatform = testArgs[msbuildPlatformArgIndex + 1] ?? throw "--msbuild-platform needs an argument";
@@ -308,6 +357,9 @@ endif()
 			testHlcBuildHelperCompiler();
 
 		getHlDependencies();
+		final supportsV7 = !withJitTests || supportsBytecodeV7();
+		if (!supportsV7)
+			infoMsg("HashLink does not support bytecode v7; version 7 or later JIT binaries will not be run.");
 
 		final extraArgsList = [
 			for (analyzerArgs in [[], ["--undefine", "analyzer-optimize"]])
@@ -317,7 +369,7 @@ endif()
 		for (extraArgs in extraArgsList) {
 			if (Hl.withJitTests) {
 				runCommand("haxe", ["compile-hl.hxml"].concat(extraArgs).concat(haxeArgs));
-				runCommand(hlBinary, ['bin/unit.hl']);
+				runCompatibleBytecode("bin/unit.hl", supportsV7, () -> runCommand(hlBinary, ['bin/unit.hl']));
 			}
 			if (Hl.withHlcTests) {
 				runCommand("haxe", ["compile-hlc.hxml"].concat(extraArgs).concat(haxeArgs));
@@ -331,7 +383,7 @@ endif()
 		changeDirectory(sysDir);
 		if (Hl.withJitTests) {
 			runCommand("haxe", haxeArgs.concat(["compile-hl.hxml"]));
-			runSysTest(hlBinary, ["bin/hl/sys.hl"]);
+			runCompatibleBytecode("bin/hl/sys.hl", supportsV7, () -> runSysTest(hlBinary, ["bin/hl/sys.hl"]));
 		}
 		if (Hl.withHlcTests) {
 			runCommand("haxe", haxeArgs.concat(["compile-hlc.hxml"]));
