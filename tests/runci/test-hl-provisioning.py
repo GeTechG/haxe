@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 
 
 REPO = Path(__file__).resolve().parents[2]
-HASHLINK_REVISION = "b7a46cd1b666eec163d35bf2335fabf7c6b24a3a"
+HASHLINK_REVISION = "dd22f0d3de7ae977384b93c17ef069d0013b343f"
 
 GIT_WRAPPER = """\
 if [ "$1" = -C ] && [ "$3" = fetch ]; then

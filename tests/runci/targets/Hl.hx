@@ -12,8 +12,8 @@ using StringTools;
 using haxe.io.Path;
 
 class Hl {
-	// Newer HashLink headers renamed hl_type.vobj_proto, which HL/C still emits.
-	static final hlRevision = "b7a46cd1b666eec163d35bf2335fabf7c6b24a3a";
+	// First upstream revision with the x86-64 JIT fix for UI8/UI16 comparisons.
+	static final hlRevision = "dd22f0d3de7ae977384b93c17ef069d0013b343f";
 	static final hlCacheName = 'hashlink-$hlRevision';
 	static final hlSrc = Path.join([getDownloadPath(), hlCacheName]);
 	static final hlHaxelib = Path.join([hlSrc, "other/haxelib"]);
