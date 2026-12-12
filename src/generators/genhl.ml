@@ -1734,7 +1734,7 @@ and unsafe_cast_to ?(debugchk=true) ctx (r:reg) (t:ttype) p =
 	match rt with
 	| HFun _ ->
 		cast_to ctx r t p
-	| HDyn when is_array_type t ->
+	| HDyn when is_array_type t || (match t with HFun _ -> true | _ -> false) ->
 		cast_to ctx r t p
 	| (HDyn | HObj _) when (match t with HVirtual _ -> true | _ -> false) ->
 		cast_to ctx r t p
