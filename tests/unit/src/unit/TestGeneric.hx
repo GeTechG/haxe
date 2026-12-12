@@ -73,4 +73,19 @@ class TestGeneric extends Test {
 		var a = new MyGeneric<Int->Int>(function(i:Int):Int return i * i);
 		eq(4, a.t(2));
 	}
+
+	static function dispatch<T>(listeners:Array<T->Void>, value:T):Void {
+		for (listener in listeners)
+			listener(value);
+	}
+
+	function testGenericCallbackDispatch() {
+		final received:Array<String> = [];
+		final listeners:Array<Bool->Void> = [value -> {
+			received.push(value ? "true" : "false");
+		}];
+		dispatch(listeners, true);
+		dispatch(listeners, false);
+		aeq(["true", "false"], received);
+	}
 }
