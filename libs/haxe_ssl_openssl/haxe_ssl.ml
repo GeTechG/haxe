@@ -1,5 +1,3 @@
-let unimplemented () = failwith "Unimplemented"
-
 exception Error of string
 exception Verify_error of string
 
@@ -9,39 +7,42 @@ module Certificate = struct
     let from_file file = Chain (ref (Ssl.certs_from_file file))
 
     let from_path path =
+        let entries =
+            try Sys.readdir path
+            with Sys_error msg -> raise (Error msg)
+        in
         match (Array.fold_right (fun file certs ->
             let file_certs = try Ssl.certs_from_file (path ^ "/" ^ file) with _ -> [] in
             file_certs @ certs
-        ) (Sys.readdir path) []) with
+        ) entries []) with
             | (_ :: _) as certs -> Chain (ref certs)
-            | [] -> failwith ("no certs in path: " ^ path)
+            | [] -> raise (Error ("no certs in path: " ^ path))
 
     let from_string data = Chain (ref (Ssl.certs_from_string data))
 
     let load_defaults () = Default
 
-    let get_alt_names crt =
-        match crt with Chain certs -> Ssl.cert_get_alt_names (List.hd !certs) | _ -> failwith "not a cert"
-    let get_not_before crt =
-        match crt with Chain certs -> Ssl.cert_get_not_before (List.hd !certs) | _ -> failwith "not a cert"
-    let get_not_after crt =
-        match crt with Chain certs -> Ssl.cert_get_not_after (List.hd !certs) | _ -> failwith "not a cert"
-    let get_issuer crt name =
-        match crt with Chain certs -> Ssl.cert_get_issuer (List.hd !certs) name | _ -> failwith "not a cert"
-    let get_subject crt name =
-        match crt with Chain certs -> Ssl.cert_get_subject (List.hd !certs) name | _ -> failwith "not a cert"
-    let next crt = match crt with 
+    let head_cert = function
+        | Chain { contents = cert :: _ } -> cert
+        | Default | Chain { contents = [] } -> raise (Error "not a cert")
+
+    let get_alt_names crt = Ssl.cert_get_alt_names (head_cert crt)
+    let get_not_before crt = Ssl.cert_get_not_before (head_cert crt)
+    let get_not_after crt = Ssl.cert_get_not_after (head_cert crt)
+    let get_issuer crt name = Ssl.cert_get_issuer (head_cert crt) name
+    let get_subject crt name = Ssl.cert_get_subject (head_cert crt) name
+    let next crt = match crt with
         | Default ->
-            failwith "cannot call next on default crt chain"
-        | Chain certs -> match !certs with | [_] | [] -> None | (_ :: tail) -> Some (Chain (ref tail)) 
+            raise (Error "cannot call next on default crt chain")
+        | Chain certs -> match !certs with | [_] | [] -> None | (_ :: tail) -> Some (Chain (ref tail))
     let add_pem crt pem =
         match crt with
             | Chain certs -> certs := !certs @ (Ssl.certs_from_string pem)
-            | Default -> failwith "not a cert"
+            | Default -> raise (Error "not a cert")
     let add_der crt der =
         match crt with
             | Chain certs -> certs := !certs @ [Ssl.cert_from_bytes der]
-            | Default -> failwith "not a cert"
+            | Default -> raise (Error "not a cert")
 end
 
 module Key = struct

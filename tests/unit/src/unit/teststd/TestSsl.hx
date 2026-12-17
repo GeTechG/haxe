@@ -105,6 +105,156 @@ eq(cert.issuer("O"), "Test Dev CA");
 var cert2 = cert.next();
 eq(cert2.commonName, "localhost");
 
+#if interp
+// Regression checks for eval OpenSSL backend (GC safety, error handling, bounds, non-interactive key loading)
+var certNoSan = sys.ssl.Certificate.fromString("-----BEGIN CERTIFICATE-----
+MIICzjCCAbagAwIBAgICA+kwDQYJKoZIhvcNAQELBQAwKTETMBEGA1UEAwwKbm9z
+YW4udGVzdDESMBAGA1UECgwJSGF4ZSBUZXN0MCAXDTIwMDEwMTAwMDAwMFoYDzIw
+OTkwMTAxMDAwMDAwWjApMRMwEQYDVQQDDApub3Nhbi50ZXN0MRIwEAYDVQQKDAlI
+YXhlIFRlc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCzUDa4XeWM
+olZeVOU4431+PDvhIua1g7qkrXN0jkkFoA2LWdY2/qeEQCer62RoQgPwybyawfru
+HdbaRiynVy2omRzVthpYEouldYNUc1bFPavpZychhA1FIGZQtTSXSWJB+1DcF1dx
+SeHeBeYNxgLcNxqqm0nhjKxs7oXubP82wEs1RIlzs8p9i5Ox4traMs/hGIjrsEP/
+bzfbQW6GpIJVB9jBmY042dWNVOQdRfrbUmXSSwYCKVEivDBu2XORTmmylbHFAEqQ
+8usW+Dz0qmUL33ETedka4ncqmsO+d/QEMTc7o+q2DrrNUAI/0RvDUYJgZlz7xAX4
+TITbLgU18Q9ZAgMBAAEwDQYJKoZIhvcNAQELBQADggEBAA6t0L88e/pB/i4sD8O8
+EM4vFSvu47BegB3vJfuvTNUVJvdABmOu5fXg1UPAVRTyvfrMDZJP/5z3aheahkKQ
+WOesdYrAuni9899kcPfodE54MVb8koa9ryH+NiDMmW/SfxtVC2N+jsNiA4+YaAiB
+BjoutOMjStUqrqxqYZO65zJwyPlM0US/NLIRrQNzbjwp+SVqtGdFKnszfPmgVH12
+L9T9ppM4QQVanVsKgd+IWWnXoUDgPfPHxFCut0GYq2eJSN4MfCti8wmg36eP74A4
+ZocGR3kP5mjRUW2rQLQvKbsfXX7NIcNxamdnvOWrfz56P7/ZyG+TYzQAtBsy7f7l
+q4M=
+-----END CERTIFICATE-----
+");
+eq(certNoSan.commonName, "nosan.test");
+for (_ in 0...5) {
+	aeq([], certNoSan.altNames);
+}
+eval.vm.Gc.full_major();
+
+function expectThrow(fn:Void->Void) {
+	var threw = false;
+	try {
+		fn();
+	} catch (_:Dynamic) {
+		threw = true;
+	}
+	t(threw);
+}
+
+// Server SSL_CTX creation throws catchable exception and does not crash on GC finalization
+expectThrow(() -> new sys.ssl.Socket().bind(new sys.net.Host("127.0.0.1"), 0));
+eval.vm.Gc.full_major();
+
+// Invalid PEM does not leave uninitialized GC roots
+for (_ in 0...5) {
+	expectThrow(() -> sys.ssl.Certificate.fromString("not a valid pem"));
+}
+eval.vm.Gc.full_major();
+
+// Encrypted PEM without passphrase fails immediately without prompting
+var encryptedPem = "-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: DES-EDE3-CBC,AE34A89AA63FDD47
+
+/kUM/ePW36lW0pg7X6bujFLISlf6r2u28VJ6sZ2TzS4o6x6o8imzX7q0lmTMYCJa
+fpjWp9DJPhY6p1a6uEJoyuIJIWKeb1Hc40cpyrC216kHSkdbizlkcqBVGvSZfL1f
+KTuLgM3JvRi/i0YYxI6FlLZcAHPQ5mIwr7Jf45azcotNHKlEf0y5RJEzoOGfAAgK
+wsVTU7tvJ7E0NJy+DxTuNKzja95jDiCA/DtCqOHVBRkw1sFSOQEISza5HnPce9PG
+/bjwI/I9c/UV0hSRo2clSOslljnH3HsroZw94Ek9OJbHWSTcY7/YHyXVI5bbcU9d
+fOATh3RLuaRQ6NxgHGLVbcJL6cM+ZqSnLDEAft3UFfxd1KOFDKj6XCJtnJd/UZYv
+rq4hEY6RJI8SzbUs3LVnVrNaZjLop+tCK45a2kwWuZztGGMGPZSn3VP0VAts2Iyo
+221a9NN+gzQ2CekU/cz1hi8SiRN6g7zwZwwcFZwFUzTdt4ARZTDbf0GSBaqp9QFK
+t8LpPR0SsKOFcrpyFDTJ0Ik0YS9K0hruvYWa1g2bcYVRK5hI1qVPgBP46+CwocPA
+bUOdenpC3wpAeqrPsRY9jCYc1yeClZaceLe7aRUJkOggyrzRzDn6kbO20IuSRXBS
+CSgYNOnoQD2tSqEXq5ui2Ti/JL7qybHYNG4GMhz3waKyyOl1JdmyvqxI91kp2Iwh
+SwG1KfWejIvL1UUvuyZI4qrzUnub498vEmqe2l3U7yS8ggu6D3k6lT42LQ6Rzgey
+SqOvWugED/b91dP5AXPq0VJAT1A0Rn75YYYpBuq8SFZRfXmFr5K3qgeCFA3hB+TD
+qVHxjirxIGM6umV8tJXWeRLWgIPRoBjTi6zYvckhy5hDCw17GCgwe9jHb3xDfpyx
+uoTYcPADk4kwq0ylsp4HIsfZ5AjPMDEXi+2A0a9wREJpK8jAF56SaSHRIAfQNeGn
+iuihj9fqM6pDL4jx0lIAMH4c8vypraGFTWO4amMtd/67tVMhO4V1el5w61U5qXXl
+RYFVQ6TExpX3uKXgomIcWvs214c1ZOdmpC/OZciqv1ga8+zaswQ4zsIuAQD8BYRe
+TBEwNUhRg5PqE0Z6I+beWtkD1giLeaKweJ0Dymh9D2mhX7e1WJIuI9j0m8+kT6/k
+jURamNaQYLDnIOpUDPm4TqQ4kH6PYX/I7XHx78cfL+Ki58tyCR0Kgk8TJH4o05pZ
+hujvigWTp7WM4bL/0GGVTTsGGT36a300rronkOJGh1gWX9HtSAk3QdnxiNJqrhP6
+ZP3mWHaa/qZUr2tfvk5pg7vQ9u1Qny9Xo7JkrNWMUCfvgimYE37BgO8uGsKwjx1a
+IMsFlGStF+KKUeCrt2nI+JUFPvQtu//kmnHuqP4dNvr3GTHigS7t2MFYHzKpyIsC
+ObNZXrv+q5eMpineWTTetTwfMXX/4oVfAED415i2frAbDeGEH7MFEZcJmkcQY88M
+wuvjR5hB9UTMYQPZvRVysrTzCBskKVafMarAeGat42gHVDBKTc5FJ3D4FeQnHN9T
+LidMKXdXhV2XNArLSksIaqO3HWiCVwHCsXhwNuYaHuwi2/S2pS6uuzur74fQLYjw
+-----END RSA PRIVATE KEY-----
+";
+expectThrow(() -> sys.ssl.Key.readPEM(encryptedPem, false));
+expectThrow(() -> sys.ssl.Key.loadFile("/nonexistent/haxe_ssl_key_test", false));
+
+// Digest error checks: signing with public key must throw; RIPEMD160 must either succeed accurately or throw
+expectThrow(() -> sys.ssl.Digest.sign(bin, pubkey, SHA256));
+try {
+	eq(sys.ssl.Digest.make(bin, sys.ssl.DigestAlgorithm.RIPEMD160).toHex().toLowerCase(), "8476ee4631b9b30ac2754b0ee0c47e161d3f724c");
+} catch (_:Dynamic) {
+	t(true);
+}
+
+// Default certificate sentinel and loadPath errors throw catchable Haxe exceptions
+var defCert = sys.ssl.Certificate.loadDefaults();
+expectThrow(() -> defCert.commonName);
+expectThrow(() -> defCert.altNames);
+expectThrow(() -> defCert.notBefore);
+expectThrow(() -> defCert.notAfter);
+expectThrow(() -> defCert.next());
+expectThrow(() -> defCert.issuer("CN"));
+expectThrow(() -> defCert.subject("CN"));
+expectThrow(() -> sys.ssl.Certificate.loadPath("/nonexistent/haxe_ssl_cert_path_test"));
+
+// Config.setCa accepts null and duplicate certs in chain; Ssl.setHostname & read/write bounds throw catchable exceptions
+var cfg = new eval.ssl.Config(false);
+cfg.setCa(null);
+var dupCert = sys.ssl.Certificate.fromString("-----BEGIN CERTIFICATE-----
+MIICzjCCAbagAwIBAgICA+kwDQYJKoZIhvcNAQELBQAwKTETMBEGA1UEAwwKbm9z
+YW4udGVzdDESMBAGA1UECgwJSGF4ZSBUZXN0MCAXDTIwMDEwMTAwMDAwMFoYDzIw
+OTkwMTAxMDAwMDAwWjApMRMwEQYDVQQDDApub3Nhbi50ZXN0MRIwEAYDVQQKDAlI
+YXhlIFRlc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCzUDa4XeWM
+olZeVOU4431+PDvhIua1g7qkrXN0jkkFoA2LWdY2/qeEQCer62RoQgPwybyawfru
+HdbaRiynVy2omRzVthpYEouldYNUc1bFPavpZychhA1FIGZQtTSXSWJB+1DcF1dx
+SeHeBeYNxgLcNxqqm0nhjKxs7oXubP82wEs1RIlzs8p9i5Ox4traMs/hGIjrsEP/
+bzfbQW6GpIJVB9jBmY042dWNVOQdRfrbUmXSSwYCKVEivDBu2XORTmmylbHFAEqQ
+8usW+Dz0qmUL33ETedka4ncqmsO+d/QEMTc7o+q2DrrNUAI/0RvDUYJgZlz7xAX4
+TITbLgU18Q9ZAgMBAAEwDQYJKoZIhvcNAQELBQADggEBAA6t0L88e/pB/i4sD8O8
+EM4vFSvu47BegB3vJfuvTNUVJvdABmOu5fXg1UPAVRTyvfrMDZJP/5z3aheahkKQ
+WOesdYrAuni9899kcPfodE54MVb8koa9ryH+NiDMmW/SfxtVC2N+jsNiA4+YaAiB
+BjoutOMjStUqrqxqYZO65zJwyPlM0US/NLIRrQNzbjwp+SVqtGdFKnszfPmgVH12
+L9T9ppM4QQVanVsKgd+IWWnXoUDgPfPHxFCut0GYq2eJSN4MfCti8wmg36eP74A4
+ZocGR3kP5mjRUW2rQLQvKbsfXX7NIcNxamdnvOWrfz56P7/ZyG+TYzQAtBsy7f7l
+q4M=
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIICzjCCAbagAwIBAgICA+kwDQYJKoZIhvcNAQELBQAwKTETMBEGA1UEAwwKbm9z
+YW4udGVzdDESMBAGA1UECgwJSGF4ZSBUZXN0MCAXDTIwMDEwMTAwMDAwMFoYDzIw
+OTkwMTAxMDAwMDAwWjApMRMwEQYDVQQDDApub3Nhbi50ZXN0MRIwEAYDVQQKDAlI
+YXhlIFRlc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCzUDa4XeWM
+olZeVOU4431+PDvhIua1g7qkrXN0jkkFoA2LWdY2/qeEQCer62RoQgPwybyawfru
+HdbaRiynVy2omRzVthpYEouldYNUc1bFPavpZychhA1FIGZQtTSXSWJB+1DcF1dx
+SeHeBeYNxgLcNxqqm0nhjKxs7oXubP82wEs1RIlzs8p9i5Ox4traMs/hGIjrsEP/
+bzfbQW6GpIJVB9jBmY042dWNVOQdRfrbUmXSSwYCKVEivDBu2XORTmmylbHFAEqQ
+8usW+Dz0qmUL33ETedka4ncqmsO+d/QEMTc7o+q2DrrNUAI/0RvDUYJgZlz7xAX4
+TITbLgU18Q9ZAgMBAAEwDQYJKoZIhvcNAQELBQADggEBAA6t0L88e/pB/i4sD8O8
+EM4vFSvu47BegB3vJfuvTNUVJvdABmOu5fXg1UPAVRTyvfrMDZJP/5z3aheahkKQ
+WOesdYrAuni9899kcPfodE54MVb8koa9ryH+NiDMmW/SfxtVC2N+jsNiA4+YaAiB
+BjoutOMjStUqrqxqYZO65zJwyPlM0US/NLIRrQNzbjwp+SVqtGdFKnszfPmgVH12
+L9T9ppM4QQVanVsKgd+IWWnXoUDgPfPHxFCut0GYq2eJSN4MfCti8wmg36eP74A4
+ZocGR3kP5mjRUW2rQLQvKbsfXX7NIcNxamdnvOWrfz56P7/ZyG+TYzQAtBsy7f7l
+q4M=
+-----END CERTIFICATE-----
+");
+cfg.setCa(dupCert);
+var rawSsl = new eval.ssl.Ssl(cfg);
+expectThrow(() -> rawSsl.setHostname("bad\x00host"));
+var smallBuf = haxe.io.Bytes.alloc(4);
+expectThrow(() -> rawSsl.read(smallBuf, -1, 1));
+expectThrow(() -> rawSsl.read(smallBuf, 3, 2));
+expectThrow(() -> rawSsl.write(smallBuf, 0, 5));
+#end
+
 #else
 eq(1, 1);
 #end

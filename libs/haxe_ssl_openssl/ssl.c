@@ -8,6 +8,10 @@
 #include <caml/version.h>
 #include <caml/unixsupport.h>
 
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <openssl/bio.h>
@@ -16,6 +20,15 @@
 #include <openssl/tls1.h>
 #include <openssl/x509.h>
 #include <openssl/err.h>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -26,24 +39,146 @@
 #include <Security/Security.h>
 #endif
 
-CAMLnoret void raise_error_with_code(int err) {
-  char buf[512];
-  if (err != 0) {
-    ERR_error_string_n(err, buf, sizeof(buf));
-    caml_raise_with_string(*caml_named_value("haxe_ssl_openssl_error"), buf);
-  } else {
-    caml_failwith("SSL: called raise_error but there is no error in the queue");
-  }
-}
-
-CAMLnoret void ml_ssl_raise_error() {
-  int err = ERR_get_error();
-  raise_error_with_code(err);
-}
-
 CAMLnoret void ml_ssl_raise_error_string(const char *err) {
   caml_raise_with_string(*caml_named_value("haxe_ssl_openssl_error"), err);
 }
+
+static CAMLnoret void raise_openssl_error_queue(const char *fallback) {
+  unsigned long err = ERR_get_error();
+  ERR_clear_error();
+  if (err != 0) {
+    char buf[512];
+    ERR_error_string_n(err, buf, sizeof(buf));
+    ml_ssl_raise_error_string(buf);
+  } else {
+    ml_ssl_raise_error_string(fallback);
+  }
+}
+
+CAMLnoret void ml_ssl_raise_error(void) {
+  raise_openssl_error_queue("SSL error");
+}
+
+static CAMLnoret void raise_ssl_io_error(int ssl_err, int saved_errno) {
+  switch (ssl_err) {
+    case SSL_ERROR_SSL:
+      raise_openssl_error_queue("SSL protocol error");
+    case SSL_ERROR_SYSCALL: {
+      unsigned long err = ERR_get_error();
+      ERR_clear_error();
+      if (err != 0) {
+        char buf[512];
+        ERR_error_string_n(err, buf, sizeof(buf));
+        ml_ssl_raise_error_string(buf);
+      }
+      if (saved_errno != 0) {
+        ml_ssl_raise_error_string(strerror(saved_errno));
+      }
+#ifdef _WIN32
+      int wsa_err = WSAGetLastError();
+      if (wsa_err != 0) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "SSL syscall error (WSA %d)", wsa_err);
+        ml_ssl_raise_error_string(buf);
+      }
+#endif
+      ml_ssl_raise_error_string("SSL: unexpected EOF");
+    }
+    case SSL_ERROR_ZERO_RETURN:
+      ERR_clear_error();
+      ml_ssl_raise_error_string("SSL: connection closed");
+    default:
+      raise_openssl_error_queue("SSL error");
+  }
+}
+
+#ifndef _WIN32
+static double ssl_monotonic_sec(void) {
+  struct timespec ts;
+#ifdef CLOCK_MONOTONIC
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+  }
+#endif
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  return (double)tv.tv_sec + (double)tv.tv_usec * 1e-6;
+}
+
+static int ssl_poll_until_deadline(int fd, int want_write, double deadline) {
+  struct pollfd pfd;
+  pfd.fd = fd;
+  pfd.events = want_write ? POLLOUT : POLLIN;
+  for (;;) {
+    double remaining = deadline - ssl_monotonic_sec();
+    int timeout_ms;
+    if (remaining <= 0.0) {
+      timeout_ms = 0;
+    } else {
+      double ms = remaining * 1000.0;
+      if (ms >= 2147483647.0) {
+        timeout_ms = 2147483647;
+      } else {
+        timeout_ms = (int)ms;
+        if ((double)timeout_ms < ms) timeout_ms++;
+        if (timeout_ms < 1) timeout_ms = 1;
+      }
+    }
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, timeout_ms);
+    if (pr > 0) {
+      return 1;
+    }
+    if (pr == 0) {
+      if (timeout_ms == 0 || ssl_monotonic_sec() >= deadline) {
+        return 0;
+      }
+      continue;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    return 1;
+  }
+}
+
+static int ssl_should_retry_eintr(SSL *ssl, int ssl_err, int saved_errno,
+                                  int default_write, double *deadline,
+                                  int *has_deadline, double start_time) {
+  if (saved_errno != EINTR) {
+    return 0;
+  }
+  if (ssl_err != SSL_ERROR_WANT_READ && ssl_err != SSL_ERROR_WANT_WRITE &&
+      !(ssl_err == SSL_ERROR_SYSCALL && ERR_peek_error() == 0)) {
+    return 0;
+  }
+  int want_write = (ssl_err == SSL_ERROR_WANT_WRITE) ? 1
+                 : (ssl_err == SSL_ERROR_WANT_READ) ? 0
+                 : default_write;
+  int fd = want_write ? SSL_get_wfd(ssl) : SSL_get_rfd(ssl);
+  if (fd < 0) {
+    return 0;
+  }
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags >= 0 && (flags & O_NONBLOCK) != 0) {
+    return 1;
+  }
+  if (!*has_deadline) {
+    struct timeval tv;
+    socklen_t tvlen = sizeof(tv);
+    int opt = want_write ? SO_SNDTIMEO : SO_RCVTIMEO;
+    if (getsockopt(fd, SOL_SOCKET, opt, &tv, &tvlen) == 0 &&
+        (tv.tv_sec > 0 || tv.tv_usec > 0)) {
+      *deadline = start_time + (double)tv.tv_sec + (double)tv.tv_usec * 1e-6;
+      *has_deadline = 1;
+    }
+  }
+  if (*has_deadline) {
+    return ssl_poll_until_deadline(fd, want_write, *deadline);
+  }
+  return 1;
+}
+#endif
 
 #define Ssl_ctx_val(v) *((SSL_CTX **)Data_custom_val(v))
 
@@ -74,13 +209,11 @@ static WINBOOL add_cert_to_store(X509 *cert, HCERTSTORE store,
     return FALSE;
   }
 
-  if (!CertAddEncodedCertificateToStore(store, X509_ASN_ENCODING, cert_ptr,
-                                        cert_ptr_len, CERT_STORE_ADD_ALWAYS,
-                                        ppCertContext)) {
-    return FALSE;
-  }
-
-  return TRUE;
+  WINBOOL ok = CertAddEncodedCertificateToStore(store, X509_ASN_ENCODING, cert_ptr,
+                                                cert_ptr_len, CERT_STORE_ADD_ALWAYS,
+                                                ppCertContext);
+  OPENSSL_free(cert_ptr);
+  return ok;
 }
 
 static int cert_verify_cb(X509_STORE_CTX *store_ctx, void *arg) {
@@ -150,8 +283,6 @@ static int cert_verify_cb(X509_STORE_CTX *store_ctx, void *arg) {
       return 0;
     }
 
-    printf("host_name_wc_len: %i\n", host_name_wc_len);
-  
     wide_host_name = OPENSSL_malloc(sizeof(WCHAR) * host_name_wc_len);
     if (!wide_host_name) {
       CertFreeCertificateChain(chain_context);
@@ -168,11 +299,6 @@ static int cert_verify_cb(X509_STORE_CTX *store_ctx, void *arg) {
       return 0;
     }
   }
-
-  fprintf(stderr, "hostname: %s\n", host_name);
-  fflush(stderr);
-  fwprintf(stderr, L"wide hostname: %s\n", wide_host_name);
-  fflush(stderr);
 
   SSL_EXTRA_CERT_CHAIN_POLICY_PARA extra_para = {0};
   extra_para.dwAuthType = AUTHTYPE_SERVER;
@@ -295,7 +421,10 @@ static int cert_verify_cb(X509_STORE_CTX *store_ctx, void *arg)
   }
   
   AUTO_RELEASE_ARRAY CFMutableArrayRef policies = CFArrayCreateMutable(NULL, 1, NULL);
-  AUTO_RELEASE CFStringRef hostname = CFStringCreateWithCString(NULL, SSL_get_app_data(ssl), kCFStringEncodingUTF8);
+  const char *host_name = SSL_get_app_data(ssl);
+  AUTO_RELEASE_IF_NOT_NULL CFStringRef hostname = host_name
+      ? CFStringCreateWithCString(NULL, host_name, kCFStringEncodingUTF8)
+      : NULL;
   SecPolicyRef policy = SecPolicyCreateSSL(true, hostname);
   CFArrayAppendValue(policies, policy);
   AUTO_RELEASE_IF_NOT_NULL SecTrustRef trust = NULL;
@@ -316,23 +445,88 @@ static int cert_verify_cb(X509_STORE_CTX *store_ctx, void *arg)
 }
 #endif
 
+#ifndef USE_PLATFORM_VERIFIER
+static int configure_default_ca_paths(SSL_CTX *ctx) {
+  ERR_clear_error();
+  if (!SSL_CTX_set_default_verify_paths(ctx)) {
+    return 0;
+  }
+#ifndef _WIN32
+  const char *env_file = getenv(X509_get_default_cert_file_env());
+  const char *env_dir = getenv(X509_get_default_cert_dir_env());
+  if ((env_file && env_file[0] != '\0') || (env_dir && env_dir[0] != '\0')) {
+    return 1;
+  }
+  struct stat st;
+  const char *def_file = X509_get_default_cert_file();
+  const char *def_dir = X509_get_default_cert_dir();
+  int has_def_file = (def_file && stat(def_file, &st) == 0 && S_ISREG(st.st_mode));
+  int has_def_dir = (def_dir && stat(def_dir, &st) == 0 && S_ISDIR(st.st_mode));
+  if (has_def_file || has_def_dir) {
+    return 1;
+  }
+  static const char *const fallback_files[] = {
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+    "/usr/local/share/certs/ca-root-nss.crt",
+    "/etc/openssl/certs/ca-certificates.crt",
+    NULL
+  };
+  static const char *const fallback_dirs[] = {
+    "/etc/ssl/certs",
+    "/etc/pki/tls/certs",
+    "/system/etc/security/cacerts",
+    NULL
+  };
+  for (int i = 0; fallback_files[i] != NULL; i++) {
+    if (stat(fallback_files[i], &st) == 0 && S_ISREG(st.st_mode)) {
+      if (SSL_CTX_load_verify_locations(ctx, fallback_files[i], NULL) == 1) {
+        break;
+      }
+      ERR_clear_error();
+    }
+  }
+  for (int i = 0; fallback_dirs[i] != NULL; i++) {
+    if (stat(fallback_dirs[i], &st) == 0 && S_ISDIR(st.st_mode)) {
+      if (SSL_CTX_load_verify_locations(ctx, NULL, fallback_dirs[i]) == 1) {
+        break;
+      }
+      ERR_clear_error();
+    }
+  }
+#endif
+  return 1;
+}
+#endif
+
 CAMLprim value ml_ssl_ctx_create(value is_server) {
     CAMLparam1(is_server);
 
     CAMLlocal1(obj);
-    obj = caml_alloc_custom(&ssl_ctx_ops, sizeof(SSL *), 0, 1);
     if (Bool_val(is_server)) {
-      caml_failwith("ssl server not supported (yet)");
+      ml_ssl_raise_error_string("ssl server not supported (yet)");
     }
+
+    obj = caml_alloc_custom(&ssl_ctx_ops, sizeof(SSL_CTX *), 0, 1);
+    Ssl_ctx_val(obj) = NULL;
+
+    ERR_clear_error();
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) {
+      ERR_clear_error();
       ml_ssl_raise_error_string("failed to create SSL_CTX");
     }
 
 #ifdef USE_PLATFORM_VERIFIER
     SSL_CTX_set_cert_verify_callback(ctx, cert_verify_cb, NULL);
 #else
-    if (!SSL_CTX_set_default_verify_paths(ctx)) {
+    if (!configure_default_ca_paths(ctx)) {
+      SSL_CTX_free(ctx);
+      ERR_clear_error();
       ml_ssl_raise_error_string("failed to set default verification paths");
     }
 #endif
@@ -344,11 +538,12 @@ CAMLprim value ml_ssl_ctx_create(value is_server) {
 CAMLprim value ml_ssl_ctx_set_verify_mode(value ctx, value mode) {
     CAMLparam2(ctx, mode);
 
-    int vmode;
+    int vmode = SSL_VERIFY_PEER;
     switch (Int_val(mode)) {
         case 0: vmode = SSL_VERIFY_NONE; break;
         case 1: vmode = SSL_VERIFY_NONE; break;
         case 2: vmode = SSL_VERIFY_PEER; break;
+        default: vmode = SSL_VERIFY_PEER; break;
     }
     SSL_CTX_set_verify(Ssl_ctx_val(ctx), vmode, NULL);
 
@@ -360,7 +555,11 @@ CAMLprim value ml_ssl_ctx_set_verify_mode(value ctx, value mode) {
 CAMLprim value ml_ssl_ctx_set_cert_store(value ctx, value store) {
   CAMLparam2(ctx, store);
 
-  SSL_CTX_set1_cert_store(Ssl_ctx_val(ctx), Cert_store_val(store));
+  SSL_CTX *ssl_ctx = Ssl_ctx_val(ctx);
+  SSL_CTX_set1_cert_store(ssl_ctx, Cert_store_val(store));
+#ifdef USE_PLATFORM_VERIFIER
+  SSL_CTX_set_cert_verify_callback(ssl_ctx, NULL, NULL);
+#endif
 
   CAMLreturn(Val_unit);
 }
@@ -391,10 +590,12 @@ static struct custom_operations ssl_ops = {
 CAMLprim value ml_ssl_create(value config) {
     CAMLparam1(config);
     CAMLlocal1(obj);
-    obj = caml_alloc_custom(&ssl_ops, sizeof(SSL *), 0,
-                            1);
+    obj = caml_alloc_custom(&ssl_ops, sizeof(SSL *), 0, 1);
+    Ssl_val(obj) = NULL;
+    ERR_clear_error();
     SSL *ssl = SSL_new(Ssl_ctx_val(config));
     if (!ssl) {
+      ERR_clear_error();
       ml_ssl_raise_error_string("failed to create SSL object");
     }
     // TODO: change this when adding server support
@@ -409,8 +610,12 @@ static int read_cb(BIO *b, char *buf, int len) {
   vctx = *(value *)BIO_get_data(b);
   s = caml_alloc_string(len);
   r = caml_callback2(Field(vctx, 2), Field(vctx, 0), s);
-  memcpy(buf, String_val(s), len);
-  CAMLreturnT(int, r);
+  int n = Int_val(r);
+  if (n > 0) {
+    if (n > len) n = len;
+    memcpy(buf, String_val(s), n);
+  }
+  CAMLreturnT(int, n);
 }
 
 static int write_cb(BIO *b, const char *buf, int len) {
@@ -419,7 +624,7 @@ static int write_cb(BIO *b, const char *buf, int len) {
   vctx = *(value *)BIO_get_data(b);
   s = caml_alloc_initialized_string(len, buf);
   r = caml_callback2(Field(vctx, 1), Field(vctx, 0), s);
-  CAMLreturnT(int, r);
+  CAMLreturnT(int, Int_val(r));
 }
 
 static int destroy_bio(BIO *b) {
@@ -438,7 +643,9 @@ CAMLprim value ml_ssl_set_socket(value conn, value vsocket) {
     #else
     int socket = Int_val(vsocket);
     #endif
+    ERR_clear_error();
     if (!SSL_set_fd(Ssl_val(conn), socket)) {
+      ERR_clear_error();
       ml_ssl_raise_error_string("failed to set file descriptor");
     }
     CAMLreturn(Val_unit);
@@ -475,13 +682,28 @@ CAMLprim value ml_ssl_set_hostname(value conn, value name) {
     if (!caml_string_is_c_safe(name)) {
       ml_ssl_raise_error_string("invalid hostname (contains zero byte)");
     }
-    if (!SSL_set1_host(Ssl_val(conn), String_val(name))) {
+    ERR_clear_error();
+    SSL *ssl = Ssl_val(conn);
+    if (!SSL_set1_host(ssl, String_val(name))) {
+      ERR_clear_error();
       ml_ssl_raise_error_string("failed to set hostname");
     }
-    if(!SSL_set_tlsext_host_name(Ssl_val(conn), String_val(name))) {
+    if (!SSL_set_tlsext_host_name(ssl, String_val(name))) {
+      ERR_clear_error();
       ml_ssl_raise_error_string("failed to set Server Name Indication");
     }
-    SSL_set_app_data(Ssl_val(conn), OPENSSL_strdup(String_val(name)));
+    char *prev_host = SSL_get_app_data(ssl);
+    char *dup = OPENSSL_strdup(String_val(name));
+    if (!dup) {
+      ml_ssl_raise_error_string("failed to allocate hostname");
+    }
+    if (!SSL_set_app_data(ssl, dup)) {
+      OPENSSL_free(dup);
+      ml_ssl_raise_error_string("failed to set hostname app data");
+    }
+    if (prev_host) {
+      OPENSSL_free(prev_host);
+    }
     CAMLreturn(Val_unit);
 }
 
@@ -489,56 +711,149 @@ CAMLprim value ml_ssl_handshake(value conn) {
   CAMLparam1(conn);
 
   SSL *ssl = Ssl_val(conn);
+#ifndef _WIN32
+  double start_time = ssl_monotonic_sec();
+  double deadline = 0.0;
+  int has_deadline = 0;
+#endif
 
-  int r = SSL_do_handshake(ssl);
-  if (r == 1) {
-    CAMLreturn(Val_true);
+  for (;;) {
+    ERR_clear_error();
+    errno = 0;
+    int r = SSL_do_handshake(ssl);
+    int saved_errno = errno;
+    if (r == 1) {
+      CAMLreturn(Val_true);
+    }
+    int err = SSL_get_error(ssl, r);
+    if (err == SSL_ERROR_NONE) {
+      CAMLreturn(Val_true);
+    }
+#ifndef _WIN32
+    if (ssl_should_retry_eintr(ssl, err, saved_errno, 0, &deadline, &has_deadline, start_time)) {
+      continue;
+    }
+    if (saved_errno == EINTR && err == SSL_ERROR_SYSCALL && ERR_peek_error() == 0) {
+      CAMLreturn(Val_false);
+    }
+#endif
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+      CAMLreturn(Val_false);
+    }
+    if ((SSL_get_verify_mode(ssl) & SSL_VERIFY_PEER) != 0) {
+      long vr = SSL_get_verify_result(ssl);
+      if (vr != X509_V_OK) {
+        ERR_clear_error();
+        const char *err_str = X509_verify_cert_error_string(vr);
+        caml_raise_with_string(*caml_named_value("haxe_ssl_openssl_verify_error"), err_str);
+      }
+    }
+    raise_ssl_io_error(err, saved_errno);
   }
-  if (SSL_get_verify_result(ssl) != X509_V_OK) {
-    const char *err_str = X509_verify_cert_error_string(SSL_get_verify_result(ssl));
-    caml_raise_with_string(*caml_named_value("haxe_ssl_openssl_verify_error"), err_str);
-  }
-  int err = SSL_get_error(ssl,r);
-  if (err == SSL_ERROR_NONE) {
-    CAMLreturn(Val_true);
-  }
-  if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-    CAMLreturn(Val_false);
-  }
-
-  raise_error_with_code(err);
 }
 
 CAMLprim value ml_ssl_read(value conn, value buf, value pos, value len) {
   CAMLparam4(conn, buf, pos, len);
-  int r = SSL_read(Ssl_val(conn), Bytes_val(buf) + Int_val(pos), Int_val(len));
+  intnat pos_ = Long_val(pos);
+  intnat len_ = Long_val(len);
+  intnat buf_len = (intnat)caml_string_length(buf);
+  if (pos_ < 0 || len_ < 0 || pos_ > buf_len || len_ > buf_len - pos_) {
+    ml_ssl_raise_error_string("Invalid buffer bounds");
+  }
+  if (len_ == 0) {
+    CAMLreturn(Val_int(0));
+  }
+  if (len_ > INT_MAX) {
+    len_ = INT_MAX;
+  }
 
-  if (r <= 0) {
-    int err = SSL_get_error(Ssl_val(conn), r);
+  SSL *ssl = Ssl_val(conn);
+#ifndef _WIN32
+  double start_time = ssl_monotonic_sec();
+  double deadline = 0.0;
+  int has_deadline = 0;
+#endif
+
+  for (;;) {
+    ERR_clear_error();
+    errno = 0;
+    int r = SSL_read(ssl, Bytes_val(buf) + pos_, (int)len_);
+    int saved_errno = errno;
+    if (r > 0) {
+      CAMLreturn(Val_int(r));
+    }
+    int err = SSL_get_error(ssl, r);
+    if (err == SSL_ERROR_NONE) {
+      CAMLreturn(Val_int(0));
+    }
+#ifndef _WIN32
+    if (ssl_should_retry_eintr(ssl, err, saved_errno, 0, &deadline, &has_deadline, start_time)) {
+      continue;
+    }
+    if (saved_errno == EINTR && err == SSL_ERROR_SYSCALL && ERR_peek_error() == 0) {
+      CAMLreturn(Val_int(-1));
+    }
+#endif
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
       CAMLreturn(Val_int(-1));
-    } else if (err == SSL_ERROR_ZERO_RETURN) {
+    }
+    if (err == SSL_ERROR_ZERO_RETURN) {
       CAMLreturn(Val_int(-2));
     }
-    raise_error_with_code(err);
+    raise_ssl_io_error(err, saved_errno);
   }
-  CAMLreturn(Val_int(r));
 }
 
 CAMLprim value ml_ssl_write(value conn, value buf, value pos, value len) {
   CAMLparam4(conn, buf, pos, len);
-  int r = SSL_write(Ssl_val(conn), Bytes_val(buf) + Int_val(pos), Int_val(len));
+  intnat pos_ = Long_val(pos);
+  intnat len_ = Long_val(len);
+  intnat buf_len = (intnat)caml_string_length(buf);
+  if (pos_ < 0 || len_ < 0 || pos_ > buf_len || len_ > buf_len - pos_) {
+    ml_ssl_raise_error_string("Invalid buffer bounds");
+  }
+  if (len_ == 0) {
+    CAMLreturn(Val_int(0));
+  }
+  if (len_ > INT_MAX) {
+    len_ = INT_MAX;
+  }
 
-  if (r <= 0) {
-    int err = SSL_get_error(Ssl_val(conn), r);
+  SSL *ssl = Ssl_val(conn);
+#ifndef _WIN32
+  double start_time = ssl_monotonic_sec();
+  double deadline = 0.0;
+  int has_deadline = 0;
+#endif
+
+  for (;;) {
+    ERR_clear_error();
+    errno = 0;
+    int r = SSL_write(ssl, Bytes_val(buf) + pos_, (int)len_);
+    int saved_errno = errno;
+    if (r > 0) {
+      CAMLreturn(Val_int(r));
+    }
+    int err = SSL_get_error(ssl, r);
+    if (err == SSL_ERROR_NONE) {
+      CAMLreturn(Val_int(0));
+    }
+#ifndef _WIN32
+    if (ssl_should_retry_eintr(ssl, err, saved_errno, 1, &deadline, &has_deadline, start_time)) {
+      continue;
+    }
+    if (saved_errno == EINTR && err == SSL_ERROR_SYSCALL && ERR_peek_error() == 0) {
+      CAMLreturn(Val_int(-1));
+    }
+#endif
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
       CAMLreturn(Val_int(-1));
-    } else if (err == SSL_ERROR_ZERO_RETURN) {
+    }
+    if (err == SSL_ERROR_ZERO_RETURN) {
       CAMLreturn(Val_int(-2));
     }
-    raise_error_with_code(err);
+    raise_ssl_io_error(err, saved_errno);
   }
-  CAMLreturn(Val_int(r));
 }
 
 value ml_cert_to_value(X509 *cert);

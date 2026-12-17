@@ -43,7 +43,7 @@
 - `RunCi.hx` and `runci/` - The script CI uses to run all test suites; `runci/targets/*.hx` has the exact commands CI runs for each target and suite
 
 ## Other Directories
-- `libs/` - Bundled OCaml libraries the compiler links against (extc, swflib, ziplib, the mbedtls and neko bindings, ...), built by dune together with `src/`
+- `libs/` - Bundled OCaml libraries the compiler links against (extc, swflib, ziplib, the haxe_ssl (OpenSSL / mbedtls) and neko bindings, ...), built by dune together with `src/`
 - `plugins/` - Compiler plugins (`make plugin PLUGIN=example`)
 - `extra/` - Build, release and setup helpers
 - `.github/workflows/` - CI (GitHub Actions): all targets, on Windows, Linux and macOS, on both x86_64 and ARM64

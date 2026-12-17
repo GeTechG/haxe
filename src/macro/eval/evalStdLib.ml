@@ -2432,6 +2432,14 @@ module StdSocket = struct
 			| None -> ()
 			| Some err -> raise (Unix.Unix_error (err, "connect", ""))
 
+	let recv_eintr sock bytes =
+		let len = Bytes.length bytes in
+		retry_socket_io ~write:false sock Unix.SO_RCVTIMEO "recv" ~nonblock:(fun () -> recv_nonblock sock bytes 0 len) (fun () -> Unix.recv sock bytes 0 len [])
+
+	let send_eintr sock bytes =
+		let len = Bytes.length bytes in
+		retry_socket_io ~write:true sock Unix.SO_SNDTIMEO "send" ~nonblock:(fun () -> send_nonblock sock bytes 0 len) (fun () -> Unix.send sock bytes 0 len [])
+
 	let accept = vifun0 (fun vthis ->
 		let this = this vthis in
 		let socket,_ = catch_unix_error (fun () -> retry_socket_io ~write:false this Unix.SO_RCVTIMEO "accept" (fun () -> Unix.accept this)) () in
@@ -4333,7 +4341,7 @@ let init_standard_library builtins =
 	init_fields builtins (["eval";"luv";"_Prepare"], "Prepare_Impl_") EvalLuv.prepare_fields [];
 	init_fields builtins (["eval";"luv";"_Check"], "Check_Impl_") EvalLuv.check_fields [];
 	init_fields builtins (["eval";"luv"], "Version") EvalLuv.version_fields [];
-	EvalSsl.init_fields init_fields builtins;
+	EvalSsl.init_fields ~socket_send:StdSocket.send_eintr ~socket_receive:StdSocket.recv_eintr init_fields builtins;
 	init_fields builtins (["haxe";"atomic"; "_AtomicBool"], "AtomicBool_Impl_") EvalAtomic.atomic_bool_fields [];
 	init_fields builtins (["haxe";"atomic"; "_AtomicInt"], "AtomicInt_Impl_") EvalAtomic.atomic_int_fields [];
 	init_fields builtins (["haxe";"atomic"; "_AtomicObject"], "AtomicObject_Impl_") EvalAtomic.atomic_object_fields [];
