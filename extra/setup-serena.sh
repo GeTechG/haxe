@@ -2,7 +2,7 @@
 # Wires Serena to this checkout: ocaml-lsp for src/, the Haxe language server for std/; and ast-grep
 # (sgconfig.yml) to the Haxe grammar.
 # Run it in a new checkout or worktree and after adding a file to std/, then restart Serena.
-# Requires opam (with the libpcre2, zlib and mbedtls development packages), node, npm, curl and cc.
+# Requires opam (with the libpcre2, zlib and OpenSSL development packages), node, npm, curl and cc.
 #
 # Downloads and builds are shared between checkouts, in ${XDG_CACHE_HOME:-~/.cache}/haxe-dev:
 #   compiler/<build key>      the published build of this checkout's build key, linked as .haxe
@@ -31,7 +31,7 @@ tmps=()
 trap 'rm -rf "${tmps[@]}"' EXIT
 
 [ "$(uname -sm)" = "Linux x86_64" ] || die "the published compiler builds are Linux x86_64 only"
-command -v opam >/dev/null || die "opam not found: install opam, libpcre2-dev, zlib1g-dev and libmbedtls-dev"
+command -v opam >/dev/null || die "opam not found: install opam, libpcre2-dev, zlib1g-dev and libssl-dev"
 for tool in node npm curl cc; do
 	command -v "$tool" >/dev/null || die "$tool not found"
 done

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the Linux compiler and packs it with std into out/haxe-linux64.tar.gz.
-# Requires opam and the libpcre2, zlib and mbedtls development packages.
+# Requires opam and the libpcre2, zlib and OpenSSL development packages.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -8,7 +8,7 @@ OCAML_VERSION=${OCAML_VERSION:-5.3.0}
 export OPAMYES=1
 
 command -v opam >/dev/null || {
-	echo "opam not found: install opam, libpcre2-dev, zlib1g-dev and libmbedtls-dev" >&2
+	echo "opam not found: install opam, libpcre2-dev, zlib1g-dev and libssl-dev" >&2
 	exit 1
 }
 [ -d "${OPAMROOT:-$HOME/.opam}" ] || opam init --bare --no-setup

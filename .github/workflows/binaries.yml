@@ -65,7 +65,7 @@ jobs:
         if: steps.existing.outputs.found != 'true'
         run: |
           sudo apt-get update -qqy
-          sudo apt-get install -qqy opam libpcre2-dev zlib1g-dev libmbedtls-dev
+          sudo apt-get install -qqy opam libpcre2-dev zlib1g-dev libssl-dev
 
       - name: Build
         if: steps.existing.outputs.found != 'true'
