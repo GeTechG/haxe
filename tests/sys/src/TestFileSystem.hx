@@ -177,10 +177,14 @@ class TestFileSystem extends utest.Test {
 		var trailingName = "game\\";
 		var trailingPath = absBase + trailingName;
 		var cwdChild = "rel\\dir";
+		var driveLikeFile = "C:\\";
+		var driveLikeDir = "\\:";
 		var oldCwd = Sys.getCwd();
 		var cleanup = function() {
 			Sys.setCwd(oldCwd);
+			try FileSystem.deleteFile(driveLikeFile) catch (_:Dynamic) {}
 			for (p in [
+				driveLikeDir,
 				embeddedPath + "/" + cwdChild,
 				embeddedPath + "/rel/dir",
 				embeddedPath + "/rel",
@@ -190,12 +194,19 @@ class TestFileSystem extends utest.Test {
 				absBase + "game/one",
 				absBase + "game"
 			]) {
-				if (FileSystem.exists(p)) {
-					FileSystem.deleteDirectory(p);
-				}
+				try FileSystem.deleteDirectory(p) catch (_:Dynamic) {}
 			}
 		};
 		try {
+			// Drive-like relative paths on POSIX (before any Sys.setCwd)
+			sys.io.File.saveContent(driveLikeFile, "data");
+			Assert.isTrue(FileSystem.exists(driveLikeFile));
+			Assert.isFalse(FileSystem.isDirectory(driveLikeFile));
+			Assert.equals(4, FileSystem.stat(driveLikeFile).size);
+
+			FileSystem.createDirectory(driveLikeDir);
+			Assert.isTrue(FileSystem.isDirectory(driveLikeDir));
+
 			// Embedded backslash (absolute path)
 			FileSystem.createDirectory(embeddedPath);
 			Assert.isTrue(FileSystem.exists(embeddedPath));
@@ -207,15 +218,16 @@ class TestFileSystem extends utest.Test {
 			FileSystem.createDirectory(nestedChild);
 			Assert.isTrue(FileSystem.isDirectory(nestedChild));
 
-			// Trailing backslash: create, idempotent recreate, exists/isDirectory/stat
+			// Trailing backslash: create, idempotent recreate, exists/isDirectory/readDirectory/stat
 			FileSystem.createDirectory(trailingPath);
 			FileSystem.createDirectory(trailingPath);
 			Assert.isTrue(FileSystem.exists(trailingPath));
 			Assert.isTrue(FileSystem.isDirectory(trailingPath));
+			Assert.equals(0, FileSystem.readDirectory(trailingPath).length);
 			Assert.isTrue(FileSystem.stat(trailingPath) != null);
 			Assert.isTrue(FileSystem.readDirectory(absBase).indexOf(trailingName) > -1);
 
-			// Relative path when Sys.getCwd() contains a backslash
+			// Relative path when Sys.getCwd() contains an embedded backslash
 			Sys.setCwd(embeddedPath);
 			FileSystem.createDirectory(cwdChild);
 			Assert.isTrue(FileSystem.isDirectory(embeddedPath + "/" + cwdChild));

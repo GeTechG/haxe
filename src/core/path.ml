@@ -370,7 +370,7 @@ let rec mkdir_recursive base dir_list =
 			else
 				path
 		in
-		if not ( (path = "") || ( (path_len = 2) && ((String.sub path 1 1) = ":") ) ) then
+		if not ( (path = "") || ( Globals.is_windows && (path_len = 2) && ((String.sub path 1 1) = ":") ) ) then
 			mkdir_if_missing path;
 		mkdir_recursive (if (path = "") then "/" else path) remaining
 
