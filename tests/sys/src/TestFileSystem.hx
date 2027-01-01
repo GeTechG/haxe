@@ -184,7 +184,9 @@ class TestFileSystem extends utest.Test {
 		var driveLikeDir = isolatedDir + "/\\:";
 		var driveLikeCwdDir = isolatedDir + "/X:\\";
 		var oldCwd = Sys.getCwd();
+		var oldPath = Sys.getEnv("PATH");
 		var cleanup = function() {
+			Sys.putEnv("PATH", oldPath);
 			Sys.setCwd(oldCwd);
 			for (f in [driveLikeFile, isolatedMain, cwdCheckMain]) {
 				try FileSystem.deleteFile(f) catch (_:Dynamic) {}
@@ -267,6 +269,8 @@ class TestFileSystem extends utest.Test {
 			FileSystem.createDirectory(cwdChild);
 			Assert.isTrue(FileSystem.isDirectory(embeddedPath + "/" + cwdChild));
 			Assert.isFalse(FileSystem.exists(embeddedPath + "/rel"));
+			Assert.equals(embeddedPath + "/child", FileSystem.absolutePath("child"));
+			Assert.equals(embeddedPath + "/" + cwdChild, FileSystem.absolutePath(cwdChild));
 
 			// Relative path and Sys.getCwd() when cwd ends with a backslash
 			Sys.setCwd(absBase);
@@ -280,22 +284,36 @@ class TestFileSystem extends utest.Test {
 			Assert.isTrue(FileSystem.readDirectory(Sys.getCwd()).indexOf("child") > -1);
 			Assert.isTrue(FileSystem.stat("child") != null);
 			Assert.isFalse(FileSystem.exists(absBase + "game"));
+			Assert.equals(trailingPath + "/child", FileSystem.absolutePath("child"));
+			Assert.equals(trailingPath + "/child", FileSystem.absolutePath("./child"));
+			Assert.equals(trailingPath + "/sub\\", FileSystem.absolutePath("sub\\"));
+			Assert.equals(trailingPath + "/a\\\\b", FileSystem.absolutePath("a\\\\b"));
+			Assert.equals(trailingPath + "/c\\d", FileSystem.absolutePath("a\\b/../c\\d"));
+			Assert.equals(trailingPath + "/c\\d", FileSystem.absolutePath("a\\b//../c\\d"));
+			Assert.equals(trailingPath + "/a\\..\\b", FileSystem.absolutePath("a\\..\\b"));
+			Assert.equals(trailingPath, FileSystem.absolutePath(""));
+			Assert.equals(trailingPath, FileSystem.absolutePath("."));
+			Assert.equals(absBase.substr(0, absBase.length - 1), FileSystem.absolutePath(".."));
 
-			// Physical --cwd ending with a backslash (Vfs.macro_cwd = None)
+			// Physical --cwd ending with a backslash (Vfs.macro_cwd = None) and PATH without uname
 			sys.io.File.saveContent(cwdCheckMain, [
 				"import sys.FileSystem;",
 				"class CwdCheck {",
 				"\tstatic function main() {",
+				"\t\tvar absChild = FileSystem.absolutePath(\"child\");",
+				"\t\tif (!StringTools.endsWith(absChild, \"game\\\\/child\")) throw \"bad physical absolutePath: \" + absChild;",
 				"\t\tvar cwd = Sys.getCwd();",
 				"\t\tif (!StringTools.endsWith(cwd, \"game\\\\/\")) throw \"bad physical cwd: \" + cwd;",
 				"\t\tif (!FileSystem.isDirectory(\"child\")) throw \"isDirectory(child) failed\";",
 				"\t}",
 				"}"
 			].join("\n"));
+			Sys.putEnv("PATH", isolatedDir);
 			var cwdProc = new sys.io.Process(haxeBin, ["--cwd", trailingPath, "-p", isolatedDir, "--run", "CwdCheck"]);
 			var cwdStderr = cwdProc.stderr.readAll().toString();
 			var cwdExitCode = cwdProc.exitCode();
 			cwdProc.close();
+			Sys.putEnv("PATH", oldPath);
 			Assert.equals(0, cwdExitCode, cwdStderr);
 		} catch (e:Dynamic) {
 			cleanup();
@@ -306,10 +324,20 @@ class TestFileSystem extends utest.Test {
 	#end
 
 	function testAbsolutePath() {
+		var cwd = Sys.getCwd();
+		var relExpected = function(name:String) {
+			#if eval
+			if (Sys.systemName() != "Windows") {
+				var base = StringTools.endsWith(cwd, "/") ? cwd.substr(0, cwd.length - 1) : cwd;
+				return base + "/" + name;
+			}
+			#end
+			return haxe.io.Path.join([cwd, name]);
+		};
 		var paths = [
 			{ input: "c:\\nadako",   expected: "c:\\nadako" },
-			{ input: "nadako.js",    expected: haxe.io.Path.join([Sys.getCwd(), "nadako.js"]) },
-			{ input: "./nadako.js",  expected: haxe.io.Path.join([Sys.getCwd(), "/./nadako.js"]) },
+			{ input: "nadako.js",    expected: relExpected("nadako.js") },
+			{ input: "./nadako.js",  expected: relExpected("nadako.js") },
 			{ input: "/nadako",      expected: "/nadako" }
 		];
 		for (path in paths) {
