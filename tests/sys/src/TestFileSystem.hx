@@ -221,7 +221,7 @@ class TestFileSystem extends utest.Test {
 				"\t}",
 				"}"
 			].join("\n"));
-			var haxeBin = FileSystem.exists("/proc/self/exe") ? FileSystem.fullPath("/proc/self/exe") : "haxe";
+			var haxeBin = eval.luv.Path.exePath().resolve().toString();
 			var proc = new sys.io.Process(haxeBin, ["--cwd", isolatedDir, "--run", "DriveLike"]);
 			var stderr = proc.stderr.readAll().toString();
 			var exitCode = proc.exitCode();
