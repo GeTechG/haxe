@@ -10,7 +10,7 @@ Preserve stat's existing link following and failure semantics. Do not change oth
 
 ## Decisions
 
-Combine the existing permissions with the Linux file type encoding derived from the kind returned by `Unix.stat`. Use libuv's native uname once when the eval filesystem module initializes. This lets `stat` run without subprocesses or a dependency on `PATH`. Other hosts continue to return the permission bits from `Unix.stat`.
+Combine the existing permissions with the Linux file type encoding derived from the kind returned by `Unix.stat`. Select the mapping using the C compiler's `__linux__` macro through Extc. This keeps file type reporting independent of `PATH` and available in Linux sandboxes that deny `uname`. Other hosts continue to return the permission bits from `Unix.stat`.
 
 ## Risks / Trade-offs
 
