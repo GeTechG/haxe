@@ -177,14 +177,19 @@ class TestFileSystem extends utest.Test {
 		var trailingName = "game\\";
 		var trailingPath = absBase + trailingName;
 		var cwdChild = "rel\\dir";
-		var driveLikeFile = "C:\\";
-		var driveLikeDir = "\\:";
+		var isolatedDir = absBase + "drive_like";
+		var isolatedMain = isolatedDir + "/DriveLike.hx";
+		var driveLikeFile = isolatedDir + "/C:\\";
+		var driveLikeDir = isolatedDir + "/\\:";
 		var oldCwd = Sys.getCwd();
 		var cleanup = function() {
 			Sys.setCwd(oldCwd);
-			try FileSystem.deleteFile(driveLikeFile) catch (_:Dynamic) {}
+			for (f in [driveLikeFile, isolatedMain]) {
+				try FileSystem.deleteFile(f) catch (_:Dynamic) {}
+			}
 			for (p in [
 				driveLikeDir,
+				isolatedDir,
 				embeddedPath + "/" + cwdChild,
 				embeddedPath + "/rel/dir",
 				embeddedPath + "/rel",
@@ -198,13 +203,31 @@ class TestFileSystem extends utest.Test {
 			}
 		};
 		try {
-			// Drive-like relative paths on POSIX (before any Sys.setCwd)
-			sys.io.File.saveContent(driveLikeFile, "data");
+			// Drive-like relative paths on POSIX in a fresh eval process with physical --cwd (no virtual VFS cwd)
+			FileSystem.createDirectory(isolatedDir);
+			sys.io.File.saveContent(isolatedMain, [
+				"import sys.FileSystem;",
+				"import sys.io.File;",
+				"class DriveLike {",
+				"\tstatic function main() {",
+				"\t\tvar f = \"C:\\\\\";",
+				"\t\tvar d = \"\\\\:\";",
+				"\t\tFile.saveContent(f, \"data\");",
+				"\t\tif (!FileSystem.exists(f)) throw \"exists(C:\\\\) was false\";",
+				"\t\tif (FileSystem.isDirectory(f)) throw \"isDirectory(C:\\\\) was true\";",
+				"\t\tif (FileSystem.stat(f).size != 4) throw \"stat(C:\\\\).size != 4\";",
+				"\t\tFileSystem.createDirectory(d);",
+				"\t\tif (!FileSystem.isDirectory(d)) throw \"isDirectory(\\\\:) was false\";",
+				"\t}",
+				"}"
+			].join("\n"));
+			var haxeBin = FileSystem.exists("/proc/self/exe") ? FileSystem.fullPath("/proc/self/exe") : "haxe";
+			var proc = new sys.io.Process(haxeBin, ["--cwd", isolatedDir, "--run", "DriveLike"]);
+			var stderr = proc.stderr.readAll().toString();
+			var exitCode = proc.exitCode();
+			proc.close();
+			Assert.equals(0, exitCode, stderr);
 			Assert.isTrue(FileSystem.exists(driveLikeFile));
-			Assert.isFalse(FileSystem.isDirectory(driveLikeFile));
-			Assert.equals(4, FileSystem.stat(driveLikeFile).size);
-
-			FileSystem.createDirectory(driveLikeDir);
 			Assert.isTrue(FileSystem.isDirectory(driveLikeDir));
 
 			// Embedded backslash (absolute path)
