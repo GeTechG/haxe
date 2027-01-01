@@ -27,7 +27,7 @@ See `proposal.md` for motivation. Currently:
    - Match `| '/' -> create_unknown dir` and `| '\\' when Globals.is_windows -> create_unknown dir` and `| _ -> create_unknown (dir ^ "/")`.
 
 3. **Regression test placement:**
-   - Extend `testEvalPosixBackslash` in `tests/sys/src/TestFileSystem.hx` (inside the existing `#if eval` / `Sys.systemName() != "Windows"` test) to call `Sys.setCwd(trailingPath)`, assert `Sys.getCwd()` ends with `"\\/"`, create and inspect a child directory inside `trailingPath` via relative `FileSystem` calls, and verify cleanup.
+   - Extend `testCreateDirectoryBackslashPosix` in `tests/sys/src/TestFileSystem.hx` (inside the existing `#if eval` / `Sys.systemName() != "Windows"` test) to call `Sys.setCwd(trailingPath)`, assert `Sys.getCwd()` ends with `"\\/"`, create and inspect a child directory inside `trailingPath` via relative `FileSystem` calls, and verify cleanup.
 
 ## Risks / Trade-offs
 
