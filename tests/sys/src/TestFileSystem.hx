@@ -267,6 +267,8 @@ class TestFileSystem extends utest.Test {
 			FileSystem.createDirectory(cwdChild);
 			Assert.isTrue(FileSystem.isDirectory(embeddedPath + "/" + cwdChild));
 			Assert.isFalse(FileSystem.exists(embeddedPath + "/rel"));
+			Assert.equals(embeddedPath + "/child", FileSystem.absolutePath("child"));
+			Assert.equals(embeddedPath + "/" + cwdChild, FileSystem.absolutePath(cwdChild));
 
 			// Relative path and Sys.getCwd() when cwd ends with a backslash
 			Sys.setCwd(absBase);
@@ -280,6 +282,15 @@ class TestFileSystem extends utest.Test {
 			Assert.isTrue(FileSystem.readDirectory(Sys.getCwd()).indexOf("child") > -1);
 			Assert.isTrue(FileSystem.stat("child") != null);
 			Assert.isFalse(FileSystem.exists(absBase + "game"));
+			Assert.equals(trailingPath + "/child", FileSystem.absolutePath("child"));
+			Assert.equals(trailingPath + "/child", FileSystem.absolutePath("./child"));
+			Assert.equals(trailingPath + "/sub\\", FileSystem.absolutePath("sub\\"));
+			Assert.equals(trailingPath + "/a\\\\b", FileSystem.absolutePath("a\\\\b"));
+			Assert.equals(trailingPath + "/c\\d", FileSystem.absolutePath("a\\b/../c\\d"));
+			Assert.equals(trailingPath + "/a\\..\\b", FileSystem.absolutePath("a\\..\\b"));
+			Assert.equals(trailingPath, FileSystem.absolutePath(""));
+			Assert.equals(trailingPath, FileSystem.absolutePath("."));
+			Assert.equals(absBase.substr(0, absBase.length - 1), FileSystem.absolutePath(".."));
 
 			// Physical --cwd ending with a backslash (Vfs.macro_cwd = None)
 			sys.io.File.saveContent(cwdCheckMain, [
@@ -288,6 +299,8 @@ class TestFileSystem extends utest.Test {
 				"\tstatic function main() {",
 				"\t\tvar cwd = Sys.getCwd();",
 				"\t\tif (!StringTools.endsWith(cwd, \"game\\\\/\")) throw \"bad physical cwd: \" + cwd;",
+				"\t\tvar absChild = FileSystem.absolutePath(\"child\");",
+				"\t\tif (!StringTools.endsWith(absChild, \"game\\\\/child\")) throw \"bad physical absolutePath: \" + absChild;",
 				"\t\tif (!FileSystem.isDirectory(\"child\")) throw \"isDirectory(child) failed\";",
 				"\t}",
 				"}"

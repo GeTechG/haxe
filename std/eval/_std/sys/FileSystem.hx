@@ -37,7 +37,36 @@ class FileSystem {
 	static public function absolutePath(relPath:String):String {
 		if (haxe.io.Path.isAbsolute(relPath))
 			return relPath;
-		return haxe.io.Path.join([Sys.getCwd(), relPath]);
+		if (Sys.systemName() == "Windows")
+			return haxe.io.Path.join([Sys.getCwd(), relPath]);
+		return joinPosix(Sys.getCwd(), relPath);
+	}
+
+	static function joinPosix(cwd:String, relPath:String):String {
+		var path = if (cwd == "") {
+			relPath;
+		} else if (relPath == "") {
+			cwd;
+		} else if (StringTools.endsWith(cwd, "/")) {
+			cwd + relPath;
+		} else {
+			cwd + "/" + relPath;
+		}
+		if (path == "")
+			return "";
+		var isRoot = StringTools.startsWith(path, "/");
+		var target = [];
+		for (token in path.split("/")) {
+			if (token == ".." && target.length > 0 && target[target.length - 1] != "..") {
+				target.pop();
+			} else if (token == ".." && isRoot) {
+				// stay at root
+			} else if (token != "" && token != ".") {
+				target.push(token);
+			}
+		}
+		var result = target.join("/");
+		return isRoot ? "/" + result : result;
 	}
 
 	extern static public function isDirectory(path:String):Bool;
