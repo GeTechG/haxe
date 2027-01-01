@@ -137,6 +137,32 @@ class TestFileSystem extends utest.Test {
 		Assert.isTrue(Math.abs(stat.mtime.getTime() - before) < 10000);
 	}
 
+	#if eval
+	function testStatModeLinux() {
+		if (Sys.systemName() != "Linux")
+			return;
+
+		var file = dir + "statMode.txt";
+		var fifo = dir + "statFifo";
+		var link = dir + "statLink";
+		sys.io.File.saveContent(file, "hello");
+		Assert.equals(0, Sys.command("chmod", ["1751", file]));
+		Assert.equals(0, Sys.command("mkfifo", [fifo]));
+		Assert.equals(0, Sys.command("ln", ["-s", "statMode.txt", link]));
+
+		var fileMode = FileSystem.stat(file).mode;
+		Assert.equals(0x8000, fileMode & 0xF000);
+		Assert.equals(0x3E9, fileMode & 0xFFF); // octal 1751
+		Assert.equals(0x4000, FileSystem.stat(dir).mode & 0xF000);
+		Assert.equals(0x1000, FileSystem.stat(fifo).mode & 0xF000);
+		Assert.equals(fileMode, FileSystem.stat(link).mode);
+		Assert.raises(() -> FileSystem.stat(dir + "missing"));
+		FileSystem.deleteFile(file);
+		Assert.raises(() -> FileSystem.stat(link));
+		FileSystem.deleteFile(link);
+	}
+	#end
+
 	#if ((hl && hl_ver >= version("2.0.0")) || eval || jvm || python)
 	function testStatSubSecond() {
 		// a file written on an exact second is possible, so try a few
