@@ -49,6 +49,8 @@ external zlib_deflate_bound : zstream -> int -> int = "zlib_deflate_bound"
 
 external zlib_crc32 : bytes -> int -> int32 = "zlib_crc32"
 
+external is_linux : unit -> bool = "extc_is_linux"
+
 external time : unit -> float = "sys_time"
 
 external timestamp_ms : unit -> int64 = "sys_timestamp_ms"

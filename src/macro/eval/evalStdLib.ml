@@ -1264,8 +1264,7 @@ module StdFileSystem = struct
 	)
 
 	let stat_type_bits =
-		match Luv.System_info.uname () with
-		| Ok { sysname = "Linux"; _ } ->
+		if Extc.is_linux () then
 			(function
 			| Unix.S_REG -> 0o100000
 			| Unix.S_DIR -> 0o040000
@@ -1274,7 +1273,8 @@ module StdFileSystem = struct
 			| Unix.S_LNK -> 0o120000
 			| Unix.S_FIFO -> 0o010000
 			| Unix.S_SOCK -> 0o140000)
-		| _ -> fun _ -> 0
+		else
+			fun _ -> 0
 
 	let stat = vfun1 (fun path ->
 		let s = catch_unix_error Unix.stat (patch_path (decode_path path)) in

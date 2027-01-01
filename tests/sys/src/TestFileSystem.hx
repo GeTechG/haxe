@@ -157,6 +157,9 @@ class TestFileSystem extends utest.Test {
 		Assert.equals(0x1000, FileSystem.stat(fifo).mode & 0xF000);
 		Assert.equals(fileMode, FileSystem.stat(link).mode);
 		Assert.raises(() -> FileSystem.stat(dir + "missing"));
+		FileSystem.deleteFile(file);
+		Assert.raises(() -> FileSystem.stat(link));
+		FileSystem.deleteFile(link);
 	}
 	#end
 

@@ -498,6 +498,14 @@ static LARGE_INTEGER freq;
 static int freq_init = -1;
 #endif
 
+CAMLprim value extc_is_linux(value unit) {
+#ifdef __linux__
+	return Val_true;
+#else
+	return Val_false;
+#endif
+}
+
 CAMLprim value sys_time() {
 #ifdef _WIN32
 #define EPOCH_DIFF	(134774*24*60*60.0)
