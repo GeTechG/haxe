@@ -14,9 +14,13 @@ On POSIX platforms (`Sys.systemName() != "Windows"`), eval's `sys.FileSystem.cre
 - **AND** calling `sys.FileSystem.createDirectory` on that same path again succeeds without throwing
 - **AND** `sys.FileSystem.exists`, `sys.FileSystem.isDirectory`, and `sys.FileSystem.stat` succeed for that path
 
-#### Scenario: Creating a relative directory when cwd contains a backslash
-- **WHEN** eval code on POSIX sets the working directory to a path containing `\` and calls `sys.FileSystem.createDirectory` with a relative path (including one containing `\`)
+#### Scenario: Creating a relative directory when cwd contains an embedded backslash
+- **WHEN** eval code on POSIX sets the working directory to a path containing an embedded `\` and calls `sys.FileSystem.createDirectory` with a relative path (including one containing `\`)
 - **THEN** the directory is created inside that working directory without splitting on `\`
+
+#### Scenario: Drive-like relative paths on POSIX
+- **WHEN** eval code on POSIX creates a relative directory whose name is two characters ending with `:` (such as `\:`) or queries a regular file whose name is three characters with `:` at index 1 and trailing `\` (such as `C:\`)
+- **THEN** `sys.FileSystem.createDirectory` creates the directory and `sys.FileSystem.exists`, `isDirectory`, and `stat` query the literal path without applying Windows drive-root handling
 
 #### Scenario: Windows preserves backslash as a directory separator
 - **WHEN** eval code runs on Windows (`Globals.is_windows`)
