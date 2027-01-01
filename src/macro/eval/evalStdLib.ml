@@ -3041,7 +3041,9 @@ module StdSys = struct
 		if l = 0 then
 			encode_string "./"
 		else match dir.[l - 1] with
-		| '/' | '\\' ->
+		| '/' ->
+			create_unknown dir
+		| '\\' when Globals.is_windows ->
 			create_unknown dir
 		| _ ->
 			create_unknown (dir ^ "/")

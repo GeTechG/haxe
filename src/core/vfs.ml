@@ -54,7 +54,7 @@ let count_syscall what path =
 let full_path path =
 	let path = Path.get_full_path path in
 	let len = String.length path in
-	if len > 1 && (path.[len - 1] = '/' || path.[len - 1] = '\\') && not (len = 3 && path.[1] = ':') then String.sub path 0 (len - 1) else path
+	if len > 1 && (path.[len - 1] = '/' || (Globals.is_windows && path.[len - 1] = '\\')) && not (Globals.is_windows && len = 3 && path.[1] = ':') then String.sub path 0 (len - 1) else path
 
 let key_of_full path =
 	if Globals.is_windows then String.lowercase_ascii (String.map (fun c -> if c = '\\' then '/' else c) path) else path
@@ -65,7 +65,7 @@ let parent_key key =
 	match String.rindex_opt key '/' with
 	| Some i when i = len - 1 -> None
 	| Some 0 -> Some "/"
-	| Some 2 when key.[1] = ':' -> Some (String.sub key 0 3)
+	| Some 2 when Globals.is_windows && key.[1] = ':' -> Some (String.sub key 0 3)
 	| Some i -> Some (String.sub key 0 i)
 	| None -> None
 

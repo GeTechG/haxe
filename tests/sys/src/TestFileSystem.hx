@@ -179,15 +179,19 @@ class TestFileSystem extends utest.Test {
 		var cwdChild = "rel\\dir";
 		var isolatedDir = absBase + "drive_like";
 		var isolatedMain = isolatedDir + "/DriveLike.hx";
+		var cwdCheckMain = isolatedDir + "/CwdCheck.hx";
 		var driveLikeFile = isolatedDir + "/C:\\";
 		var driveLikeDir = isolatedDir + "/\\:";
+		var driveLikeCwdDir = isolatedDir + "/X:\\";
 		var oldCwd = Sys.getCwd();
 		var cleanup = function() {
 			Sys.setCwd(oldCwd);
-			for (f in [driveLikeFile, isolatedMain]) {
+			for (f in [driveLikeFile, isolatedMain, cwdCheckMain]) {
 				try FileSystem.deleteFile(f) catch (_:Dynamic) {}
 			}
 			for (p in [
+				driveLikeCwdDir + "/sub",
+				driveLikeCwdDir,
 				driveLikeDir,
 				isolatedDir,
 				embeddedPath + "/" + cwdChild,
@@ -195,7 +199,9 @@ class TestFileSystem extends utest.Test {
 				embeddedPath + "/rel",
 				nestedChild,
 				embeddedPath,
+				trailingPath + "/child",
 				trailingPath,
+				absBase + "game/child",
 				absBase + "game/one",
 				absBase + "game"
 			]) {
@@ -218,6 +224,12 @@ class TestFileSystem extends utest.Test {
 				"\t\tif (FileSystem.stat(f).size != 4) throw \"stat(C:\\\\).size != 4\";",
 				"\t\tFileSystem.createDirectory(d);",
 				"\t\tif (!FileSystem.isDirectory(d)) throw \"isDirectory(\\\\:) was false\";",
+				"\t\tvar xd = \"X:\\\\\";",
+				"\t\tFileSystem.createDirectory(xd);",
+				"\t\tSys.setCwd(xd);",
+				"\t\tif (!StringTools.endsWith(Sys.getCwd(), \"X:\\\\/\")) throw \"bad X:\\\\ cwd: \" + Sys.getCwd();",
+				"\t\tFileSystem.createDirectory(\"sub\");",
+				"\t\tif (!FileSystem.isDirectory(\"sub\")) throw \"isDirectory(sub) under X:\\\\ was false\";",
 				"\t}",
 				"}"
 			].join("\n"));
@@ -255,6 +267,36 @@ class TestFileSystem extends utest.Test {
 			FileSystem.createDirectory(cwdChild);
 			Assert.isTrue(FileSystem.isDirectory(embeddedPath + "/" + cwdChild));
 			Assert.isFalse(FileSystem.exists(embeddedPath + "/rel"));
+
+			// Relative path and Sys.getCwd() when cwd ends with a backslash
+			Sys.setCwd(absBase);
+			Sys.setCwd(trailingName);
+			Assert.equals(trailingPath + "/", Sys.getCwd());
+			FileSystem.createDirectory("child");
+			Assert.isTrue(FileSystem.isDirectory(trailingPath + "/child"));
+			Assert.isTrue(FileSystem.exists("child"));
+			Assert.isTrue(FileSystem.isDirectory("child"));
+			Assert.isTrue(FileSystem.readDirectory(".").indexOf("child") > -1);
+			Assert.isTrue(FileSystem.readDirectory(Sys.getCwd()).indexOf("child") > -1);
+			Assert.isTrue(FileSystem.stat("child") != null);
+			Assert.isFalse(FileSystem.exists(absBase + "game"));
+
+			// Physical --cwd ending with a backslash (Vfs.macro_cwd = None)
+			sys.io.File.saveContent(cwdCheckMain, [
+				"import sys.FileSystem;",
+				"class CwdCheck {",
+				"\tstatic function main() {",
+				"\t\tvar cwd = Sys.getCwd();",
+				"\t\tif (!StringTools.endsWith(cwd, \"game\\\\/\")) throw \"bad physical cwd: \" + cwd;",
+				"\t\tif (!FileSystem.isDirectory(\"child\")) throw \"isDirectory(child) failed\";",
+				"\t}",
+				"}"
+			].join("\n"));
+			var cwdProc = new sys.io.Process(haxeBin, ["--cwd", trailingPath, "-p", isolatedDir, "--run", "CwdCheck"]);
+			var cwdStderr = cwdProc.stderr.readAll().toString();
+			var cwdExitCode = cwdProc.exitCode();
+			cwdProc.close();
+			Assert.equals(0, cwdExitCode, cwdStderr);
 		} catch (e:Dynamic) {
 			cleanup();
 			throw e;
