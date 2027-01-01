@@ -1200,11 +1200,12 @@ module StdFileSystem = struct
 		if l = 0 then
 			"" (* don't be retarded *)
 		else match p.[l-1] with
-			| '\\' | '/' -> remove_trailing_slash (String.sub p 0 (l - 1))
+			| '/' -> remove_trailing_slash (String.sub p 0 (l - 1))
+			| '\\' when Globals.is_windows -> remove_trailing_slash (String.sub p 0 (l - 1))
 			| _ -> p
 
 	let patch_path s =
-		if String.length s > 1 && String.length s <= 3 && s.[1] = ':' then Path.add_trailing_slash s
+		if Globals.is_windows && String.length s > 1 && String.length s <= 3 && s.[1] = ':' then Path.add_trailing_slash s
 		else if s = "/" then "/"
 		else remove_trailing_slash s
 

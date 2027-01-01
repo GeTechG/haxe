@@ -161,6 +161,108 @@ class TestFileSystem extends utest.Test {
 		Assert.isTrue(FileSystem.isDirectory(testDir));
 	}
 
+	#if eval
+	function testCreateDirectoryBackslashPosix() {
+		if (Sys.systemName() == "Windows") {
+			Assert.isTrue(true);
+			return;
+		}
+		var absBase = FileSystem.fullPath(dir);
+		if (!absBase.endsWith("/")) {
+			absBase += "/";
+		}
+		var embeddedName = "game\\one";
+		var embeddedPath = absBase + embeddedName;
+		var nestedChild = embeddedPath + "/sub";
+		var trailingName = "game\\";
+		var trailingPath = absBase + trailingName;
+		var cwdChild = "rel\\dir";
+		var isolatedDir = absBase + "drive_like";
+		var isolatedMain = isolatedDir + "/DriveLike.hx";
+		var driveLikeFile = isolatedDir + "/C:\\";
+		var driveLikeDir = isolatedDir + "/\\:";
+		var oldCwd = Sys.getCwd();
+		var cleanup = function() {
+			Sys.setCwd(oldCwd);
+			for (f in [driveLikeFile, isolatedMain]) {
+				try FileSystem.deleteFile(f) catch (_:Dynamic) {}
+			}
+			for (p in [
+				driveLikeDir,
+				isolatedDir,
+				embeddedPath + "/" + cwdChild,
+				embeddedPath + "/rel/dir",
+				embeddedPath + "/rel",
+				nestedChild,
+				embeddedPath,
+				trailingPath,
+				absBase + "game/one",
+				absBase + "game"
+			]) {
+				try FileSystem.deleteDirectory(p) catch (_:Dynamic) {}
+			}
+		};
+		try {
+			// Drive-like relative paths on POSIX in a fresh eval process with physical --cwd (no virtual VFS cwd)
+			FileSystem.createDirectory(isolatedDir);
+			sys.io.File.saveContent(isolatedMain, [
+				"import sys.FileSystem;",
+				"import sys.io.File;",
+				"class DriveLike {",
+				"\tstatic function main() {",
+				"\t\tvar f = \"C:\\\\\";",
+				"\t\tvar d = \"\\\\:\";",
+				"\t\tFile.saveContent(f, \"data\");",
+				"\t\tif (!FileSystem.exists(f)) throw \"exists(C:\\\\) was false\";",
+				"\t\tif (FileSystem.isDirectory(f)) throw \"isDirectory(C:\\\\) was true\";",
+				"\t\tif (FileSystem.stat(f).size != 4) throw \"stat(C:\\\\).size != 4\";",
+				"\t\tFileSystem.createDirectory(d);",
+				"\t\tif (!FileSystem.isDirectory(d)) throw \"isDirectory(\\\\:) was false\";",
+				"\t}",
+				"}"
+			].join("\n"));
+			var haxeBin = eval.luv.Path.exePath().resolve().toString();
+			var proc = new sys.io.Process(haxeBin, ["--cwd", isolatedDir, "--run", "DriveLike"]);
+			var stderr = proc.stderr.readAll().toString();
+			var exitCode = proc.exitCode();
+			proc.close();
+			Assert.equals(0, exitCode, stderr);
+			Assert.isTrue(FileSystem.exists(driveLikeFile));
+			Assert.isTrue(FileSystem.isDirectory(driveLikeDir));
+
+			// Embedded backslash (absolute path)
+			FileSystem.createDirectory(embeddedPath);
+			Assert.isTrue(FileSystem.exists(embeddedPath));
+			Assert.isTrue(FileSystem.isDirectory(embeddedPath));
+			Assert.isTrue(FileSystem.readDirectory(absBase).indexOf(embeddedName) > -1);
+			Assert.isFalse(FileSystem.exists(absBase + "game"));
+
+			// Nested directory under a parent containing a backslash
+			FileSystem.createDirectory(nestedChild);
+			Assert.isTrue(FileSystem.isDirectory(nestedChild));
+
+			// Trailing backslash: create, idempotent recreate, exists/isDirectory/readDirectory/stat
+			FileSystem.createDirectory(trailingPath);
+			FileSystem.createDirectory(trailingPath);
+			Assert.isTrue(FileSystem.exists(trailingPath));
+			Assert.isTrue(FileSystem.isDirectory(trailingPath));
+			Assert.equals(0, FileSystem.readDirectory(trailingPath).length);
+			Assert.isTrue(FileSystem.stat(trailingPath) != null);
+			Assert.isTrue(FileSystem.readDirectory(absBase).indexOf(trailingName) > -1);
+
+			// Relative path when Sys.getCwd() contains an embedded backslash
+			Sys.setCwd(embeddedPath);
+			FileSystem.createDirectory(cwdChild);
+			Assert.isTrue(FileSystem.isDirectory(embeddedPath + "/" + cwdChild));
+			Assert.isFalse(FileSystem.exists(embeddedPath + "/rel"));
+		} catch (e:Dynamic) {
+			cleanup();
+			throw e;
+		}
+		cleanup();
+	}
+	#end
+
 	function testAbsolutePath() {
 		var paths = [
 			{ input: "c:\\nadako",   expected: "c:\\nadako" },
