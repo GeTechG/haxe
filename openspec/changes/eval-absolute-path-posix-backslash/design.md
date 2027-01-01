@@ -26,9 +26,10 @@ static public function absolutePath(relPath:String):String {
 
 ## Decisions
 
-1. **POSIX-specific join and normalization helper in `std/eval/_std/sys/FileSystem.hx`:**
+1. **In-process platform check and POSIX-specific join/normalization helper (`src/macro/eval/evalStdLib.ml`, `std/eval/_std/sys/FileSystem.hx`):**
+   - Expose `StdFileSystem.isWindows` (`vbool Globals.is_windows`) as a private `extern static function isWindows():Bool` on `sys.FileSystem`, avoiding `Sys.systemName()` which invokes external `uname` on Unix.
    - Keep `if (haxe.io.Path.isAbsolute(relPath)) return relPath;` at the start of `FileSystem.absolutePath`.
-   - When `Sys.systemName() == "Windows"`, keep `return haxe.io.Path.join([Sys.getCwd(), relPath]);`.
+   - When `isWindows()` is true, keep `return haxe.io.Path.join([Sys.getCwd(), relPath]);`.
    - Otherwise (POSIX), call a private helper `joinPosix(Sys.getCwd(), relPath)`:
      - Concatenate `cwd` and `relPath`, inserting `"/"` only if both are non-empty and `cwd` does not already end with `"/"` (never treating `\` as a trailing slash).
      - Split on `"/"` only, tracking whether the path starts with `"/"` (`isRoot`).
