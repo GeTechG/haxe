@@ -1204,6 +1204,10 @@ module StdFileSystem = struct
 			| '\\' when Globals.is_windows -> remove_trailing_slash (String.sub p 0 (l - 1))
 			| _ -> p
 
+	let isWindows = vfun0 (fun () ->
+		vbool Globals.is_windows
+	)
+
 	let patch_path s =
 		if Globals.is_windows && String.length s > 1 && String.length s <= 3 && s.[1] = ':' then Path.add_trailing_slash s
 		else if s = "/" then "/"
@@ -4023,6 +4027,7 @@ let init_standard_library builtins =
 		"exists",StdFileSystem.exists;
 		"fullPath",StdFileSystem.fullPath;
 		"isDirectory",StdFileSystem.isDirectory;
+		"isWindows",StdFileSystem.isWindows;
 		"rename",StdFileSystem.rename;
 		"readDirectory",StdFileSystem.readDirectory;
 		"stat",StdFileSystem.stat;

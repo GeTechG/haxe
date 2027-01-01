@@ -34,10 +34,12 @@ class FileSystem {
 
 	extern static public function fullPath(relPath:String):String;
 
+	extern static function isWindows():Bool;
+
 	static public function absolutePath(relPath:String):String {
 		if (haxe.io.Path.isAbsolute(relPath))
 			return relPath;
-		if (Sys.systemName() == "Windows")
+		if (isWindows())
 			return haxe.io.Path.join([Sys.getCwd(), relPath]);
 		return joinPosix(Sys.getCwd(), relPath);
 	}
