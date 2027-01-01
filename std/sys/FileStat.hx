@@ -77,7 +77,9 @@ typedef FileStat = {
 	var rdev:Int;
 
 	/** 
-		The permission bits of stat. The meaning of the bits is platform dependent.
+		The file mode, including permission bits. The meaning of the bits is platform dependent.
+		On Linux with the eval target, `mode & 0xFFF` contains the permission bits
+		and `mode & 0xF000` contains the file type bits (for example, `0x8000` for a regular file).
 	**/
 	var mode:Int;
 }

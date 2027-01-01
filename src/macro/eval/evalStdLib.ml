@@ -1263,6 +1263,19 @@ module StdFileSystem = struct
 		vnull
 	)
 
+	let stat_type_bits =
+		match Luv.System_info.uname () with
+		| Ok { sysname = "Linux"; _ } ->
+			(function
+			| Unix.S_REG -> 0o100000
+			| Unix.S_DIR -> 0o040000
+			| Unix.S_CHR -> 0o020000
+			| Unix.S_BLK -> 0o060000
+			| Unix.S_LNK -> 0o120000
+			| Unix.S_FIFO -> 0o010000
+			| Unix.S_SOCK -> 0o140000)
+		| _ -> fun _ -> 0
+
 	let stat = vfun1 (fun path ->
 		let s = catch_unix_error Unix.stat (patch_path (decode_path path)) in
 		encode_obj [
@@ -1276,7 +1289,7 @@ module StdFileSystem = struct
 			key_nlink,vint s.st_nlink;
 			key_rdev,vint s.st_rdev;
 			key_size,vint s.st_size;
-			key_mode,vint s.st_perm;
+			key_mode,vint (s.st_perm lor stat_type_bits s.st_kind);
 		]
 	)
 end
