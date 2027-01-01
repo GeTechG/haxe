@@ -161,6 +161,73 @@ class TestFileSystem extends utest.Test {
 		Assert.isTrue(FileSystem.isDirectory(testDir));
 	}
 
+	#if eval
+	function testCreateDirectoryBackslashPosix() {
+		if (Sys.systemName() == "Windows") {
+			Assert.isTrue(true);
+			return;
+		}
+		var absBase = FileSystem.fullPath(dir);
+		if (!absBase.endsWith("/")) {
+			absBase += "/";
+		}
+		var embeddedName = "game\\one";
+		var embeddedPath = absBase + embeddedName;
+		var nestedChild = embeddedPath + "/sub";
+		var trailingName = "game\\";
+		var trailingPath = absBase + trailingName;
+		var cwdChild = "rel\\dir";
+		var oldCwd = Sys.getCwd();
+		var cleanup = function() {
+			Sys.setCwd(oldCwd);
+			for (p in [
+				embeddedPath + "/" + cwdChild,
+				embeddedPath + "/rel/dir",
+				embeddedPath + "/rel",
+				nestedChild,
+				embeddedPath,
+				trailingPath,
+				absBase + "game/one",
+				absBase + "game"
+			]) {
+				if (FileSystem.exists(p)) {
+					FileSystem.deleteDirectory(p);
+				}
+			}
+		};
+		try {
+			// Embedded backslash (absolute path)
+			FileSystem.createDirectory(embeddedPath);
+			Assert.isTrue(FileSystem.exists(embeddedPath));
+			Assert.isTrue(FileSystem.isDirectory(embeddedPath));
+			Assert.isTrue(FileSystem.readDirectory(absBase).indexOf(embeddedName) > -1);
+			Assert.isFalse(FileSystem.exists(absBase + "game"));
+
+			// Nested directory under a parent containing a backslash
+			FileSystem.createDirectory(nestedChild);
+			Assert.isTrue(FileSystem.isDirectory(nestedChild));
+
+			// Trailing backslash: create, idempotent recreate, exists/isDirectory/stat
+			FileSystem.createDirectory(trailingPath);
+			FileSystem.createDirectory(trailingPath);
+			Assert.isTrue(FileSystem.exists(trailingPath));
+			Assert.isTrue(FileSystem.isDirectory(trailingPath));
+			Assert.isTrue(FileSystem.stat(trailingPath) != null);
+			Assert.isTrue(FileSystem.readDirectory(absBase).indexOf(trailingName) > -1);
+
+			// Relative path when Sys.getCwd() contains a backslash
+			Sys.setCwd(embeddedPath);
+			FileSystem.createDirectory(cwdChild);
+			Assert.isTrue(FileSystem.isDirectory(embeddedPath + "/" + cwdChild));
+			Assert.isFalse(FileSystem.exists(embeddedPath + "/rel"));
+		} catch (e:Dynamic) {
+			cleanup();
+			throw e;
+		}
+		cleanup();
+	}
+	#end
+
 	function testAbsolutePath() {
 		var paths = [
 			{ input: "c:\\nadako",   expected: "c:\\nadako" },

@@ -254,7 +254,8 @@ let add_trailing_slash p =
 	if l = 0 then
 		"./"
 	else match p.[l-1] with
-		| '\\' | '/' -> p
+		| '/' -> p
+		| '\\' when Globals.is_windows -> p
 		| _ -> p ^ "/"
 
 let comparable_path f =
@@ -267,7 +268,8 @@ let rec remove_trailing_slash p =
 	if l = 0 then
 		"./"
 	else match p.[l-1] with
-		| '\\' | '/' -> remove_trailing_slash (String.sub p 0 (l - 1))
+		| '/' -> remove_trailing_slash (String.sub p 0 (l - 1))
+		| '\\' when Globals.is_windows -> remove_trailing_slash (String.sub p 0 (l - 1))
 		| _ -> p
 
 let flat_path (p,s) =
@@ -363,7 +365,7 @@ let rec mkdir_recursive base dir_list =
 		in
 		let path_len = String.length path in
 		let path =
-			if path_len > 0 && (path.[path_len - 1] = '/' || path.[path_len - 1] == '\\') then
+			if path_len > 0 && (path.[path_len - 1] = '/' || (Globals.is_windows && path.[path_len - 1] = '\\')) then
 				String.sub path 0 (path_len - 1)
 			else
 				path
@@ -372,12 +374,15 @@ let rec mkdir_recursive base dir_list =
 			mkdir_if_missing path;
 		mkdir_recursive (if (path = "") then "/" else path) remaining
 
+let mkdir_path_sep_regex =
+	Str.regexp (if Globals.is_windows then "[\\/]+" else "/+")
+
 (**
 	Recursively creates `path`.
 	Raises `Unix.Unix_error` exceptions as-is.
 *)
 let mkdir_from_path_unix_err path =
-	let parts = Str.split_delim (Str.regexp "[\\/]+") path in
+	let parts = Str.split_delim mkdir_path_sep_regex path in
 	match parts with
 		| [] -> (* path was "" *) ()
 		| _ ->
